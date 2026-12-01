@@ -291,7 +291,7 @@ TEST(control_health_on_its_interval) {
   CHECK(opt(health, Tag::FRAMES_OK) == 1234);
   CHECK(opt(health, Tag::CLIENTS) == 1);
   CHECK(opt(health, Tag::UPTIME_S) == 5);
-  CHECK(opt(health, Tag::BUS_STATE) == static_cast<uint8_t>(tgw::BusState::SILENT));
+  CHECK(opt(health, Tag::BUS_STATE) == static_cast<uint8_t>(tgw::BusState::OFFLINE));
   CHECK(tgw::find_option(health.options, Tag::INVALID_BYTES) == nullptr);  // not measured here
 }
 

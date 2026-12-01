@@ -101,7 +101,7 @@ constexpr Spec SPECS[] = {
     fixed(Tag::REPLAYS_REJECTED, 4),
     fixed(Tag::WIFI_RSSI, 1),
     fixed(Tag::FREE_HEAP, 4),
-    fixed(Tag::DEADMAN, 5),
+    fixed(Tag::FAILSAFE, 5),
 };
 
 const Spec *spec_for(uint16_t number) {
@@ -249,12 +249,12 @@ bool known_type(uint8_t type) {
     case MessageType::CANCEL:
     case MessageType::ARM:
     case MessageType::DISARM:
-    case MessageType::ACK_FIRED:
+    case MessageType::ACK_TRIGGERED:
     case MessageType::WELCOME:
     case MessageType::FATE:
     case MessageType::ANSWER:
     case MessageType::ARMED:
-    case MessageType::FIRED:
+    case MessageType::TRIGGERED:
     case MessageType::FRAME:
     case MessageType::HEALTH:
     case MessageType::ERROR:
@@ -323,7 +323,7 @@ bool parse_core(Body &b, Decoded &r) {
       m.expected = get_le(at + 4, 4);
       return b.counted(at[8], &m.frame);
     case MessageType::DISARM:
-    case MessageType::ACK_FIRED:
+    case MessageType::ACK_TRIGGERED:
       if (!b.fixed(1, &at))
         return false;
       m.entry = at[0];
@@ -335,14 +335,14 @@ bool parse_core(Body &b, Decoded &r) {
       m.result = at[1];
       m.detail = get_le(at + 2, 2);
       return true;
-    case MessageType::FIRED:
+    case MessageType::TRIGGERED:
       if (!b.fixed(16, &at))
         return false;
       m.entry = at[0];
       m.outcome = at[1];
       m.reg = get_le(at + 2, 2);
       m.read = get_le(at + 4, 4);
-      m.fired_us = get_le(at + 8, 8);
+      m.triggered_us = get_le(at + 8, 8);
       return true;
     case MessageType::KEEPALIVE:
     case MessageType::BYE:
@@ -452,7 +452,7 @@ std::vector<uint8_t> encode(const Message &msg, const uint8_t *key, uint32_t seq
       body.insert(body.end(), msg.frame.begin(), msg.frame.end());
       break;
     case MessageType::DISARM:
-    case MessageType::ACK_FIRED:
+    case MessageType::ACK_TRIGGERED:
       put_u8(body, msg.entry);
       break;
     case MessageType::ARMED:
@@ -460,12 +460,12 @@ std::vector<uint8_t> encode(const Message &msg, const uint8_t *key, uint32_t seq
       put_u8(body, msg.result);
       put_u16(body, msg.detail);
       break;
-    case MessageType::FIRED:
+    case MessageType::TRIGGERED:
       put_u8(body, msg.entry);
       put_u8(body, msg.outcome);
       put_u16(body, msg.reg);
       put_u32(body, msg.read);
-      put_u64(body, msg.fired_us);
+      put_u64(body, msg.triggered_us);
       break;
     case MessageType::KEEPALIVE:
     case MessageType::BYE:

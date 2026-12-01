@@ -14,15 +14,15 @@
 #include "TgwEngine.h"
 #include "TgwProtocol.h"
 
-// The dead-man: put back what a silent client changed (gateway-protocol.md §15).
+// The fail-safe timeout: put back what a offline client changed (gateway-protocol.md §15).
 //
 // An authenticated client arms entries: a register, the value it wrote, and the write that
 // puts the register's earlier value back. Each client is known by the id it gives in HELLO,
 // the same across its sessions, and has its own entries, its own silence and its own
 // reports. Once no session of a client has said anything for its silence, each of its armed
-// entries is fired in turn: the gateway reads the register, and only where it still holds
+// entries is triggered in turn: the gateway reads the register, and only where it still holds
 // what the client wrote does it send the write. Someone who changed it meanwhile is never
-// written over. Each entry fires once; what came of it is kept until that client
+// written over. Each entry triggers once; what came of it is kept until that client
 // acknowledges it.
 //
 // It is a client of the engine like any other: its reads and writes wait in the same
@@ -36,33 +36,33 @@ namespace tgw {
 
 using ClientId = std::string;  // CLIENT_ID's 16 bytes; empty: entries saved before clients were known
 
-struct DeadmanEntry {
+struct FailsafeEntry {
   uint8_t number{0};
   uint8_t width{0};
   uint16_t reg{0};
   uint32_t expected{0};
   std::vector<uint8_t> frame;
 
-  bool operator==(const DeadmanEntry &other) const {
+  bool operator==(const FailsafeEntry &other) const {
     return number == other.number && width == other.width && reg == other.reg && expected == other.expected &&
            frame == other.frame;
   }
-  bool operator!=(const DeadmanEntry &other) const {
+  bool operator!=(const FailsafeEntry &other) const {
     return !(*this == other);
   }
 };
 
-struct DeadmanOutcome {
+struct FailsafeOutcome {
   uint8_t entry{0};
-  FiredOutcome outcome{FiredOutcome::NO_ANSWER};
+  TriggeredOutcome outcome{TriggeredOutcome::NO_ANSWER};
   uint16_t reg{0};
   uint32_t read{0};
-  uint64_t fired_us{0};  // 0 when it fired before the gateway restarted
+  uint64_t triggered_us{0};  // 0 when it triggered before the gateway restarted
   uint64_t kept_us{0};   // when it was kept, on this boot's clock
 };
 
 // What a gateway of registry revision 4 kept: one set of entries, no clients.
-struct DeadmanSavedV1 {
+struct FailsafeSavedV1 {
   static constexpr uint32_t MAGIC = 0x31444754;  // "TGD1"
   static constexpr size_t ENTRIES = 16;
   static constexpr size_t FRAME_LEN = 10;  // C0 6B 06, the register and value, the checksum
@@ -74,7 +74,7 @@ struct DeadmanSavedV1 {
     uint32_t expected;
     uint8_t frame[FRAME_LEN];
   };
-  struct Fired {
+  struct Triggered {
     uint8_t entry;
     uint8_t outcome;
     uint16_t reg;
@@ -84,30 +84,30 @@ struct DeadmanSavedV1 {
   uint32_t magic;
   uint16_t silence_s;
   uint8_t armed_count;
-  uint8_t fired_count;
+  uint8_t triggered_count;
   Armed armed[ENTRIES];
-  Fired fired[ENTRIES];
+  Triggered triggered[ENTRIES];
 };
 
 // What is kept through a reboot, in one fixed layout so it can be saved as one blob.
-struct DeadmanSaved {
+struct FailsafeSaved {
   static constexpr uint32_t MAGIC = 0x32444754;  // "TGD2"
   static constexpr size_t CLIENTS = 4;
   static constexpr size_t ENTRIES = 16;
-  static constexpr size_t FRAME_LEN = DeadmanSavedV1::FRAME_LEN;
+  static constexpr size_t FRAME_LEN = FailsafeSavedV1::FRAME_LEN;
   static constexpr size_t ID_LEN = 16;
 
-  using Armed = DeadmanSavedV1::Armed;
-  using Fired = DeadmanSavedV1::Fired;
+  using Armed = FailsafeSavedV1::Armed;
+  using Triggered = FailsafeSavedV1::Triggered;
   struct Client {
     uint8_t id[ID_LEN];
     uint16_t silence_s;
     uint8_t armed_count;
-    uint8_t fired_count;
+    uint8_t triggered_count;
     uint8_t owned;  // 0: entries saved before clients were known
     uint8_t reserved[3];
     Armed armed[ENTRIES];
-    Fired fired[ENTRIES];
+    Triggered triggered[ENTRIES];
   };
 
   uint32_t magic;
@@ -116,19 +116,19 @@ struct DeadmanSaved {
   Client clients[CLIENTS];
 };
 
-struct DeadmanHooks {
-  std::function<bool(DeadmanSaved &)> load;      // what was saved; false if nothing was
-  std::function<bool(DeadmanSavedV1 &)> load_v1;  // what revision 4 saved; false if nothing was
+struct FailsafeHooks {
+  std::function<bool(FailsafeSaved &)> load;      // what was saved; false if nothing was
+  std::function<bool(FailsafeSavedV1 &)> load_v1;  // what revision 4 saved; false if nothing was
   // Hands over what is to be kept. Where it is set, the platform calls `Control::saved`
   // once it is written, and an ARM is confirmed only then.
-  std::function<void(const DeadmanSaved &)> save;
+  std::function<void(const FailsafeSaved &)> save;
   std::function<void(const std::string &)> log;
 };
 
-class Deadman {
+class Failsafe {
  public:
   static constexpr uint8_t ENTRIES = 16;
-  static constexpr size_t MAX_CLIENTS = DeadmanSaved::CLIENTS;  // holding entries or reports at once
+  static constexpr size_t MAX_CLIENTS = FailsafeSaved::CLIENTS;  // holding entries or reports at once
   static constexpr uint16_t SILENCE_MIN_S = 300, SILENCE_DEFAULT_S = 900, SILENCE_MAX_S = 7200;
   static constexpr uint64_t SAVE_EVERY_US = 600000000;  // a disarm or an acknowledgment, at most this often
   static constexpr uint64_t REPORT_KEPT_US = 30ull * 24 * 3600 * 1000000;  // unacknowledged, then dropped
@@ -138,11 +138,11 @@ class Deadman {
   struct Client {
     uint64_t silence_us{uint64_t(SILENCE_DEFAULT_S) * 1000000};
     uint64_t heard_us{0};
-    std::map<uint8_t, DeadmanEntry> armed;
-    std::map<uint8_t, DeadmanOutcome> fired;
+    std::map<uint8_t, FailsafeEntry> armed;
+    std::map<uint8_t, FailsafeOutcome> triggered;
 
     bool holds() const {
-      return !armed.empty() || !fired.empty();
+      return !armed.empty() || !triggered.empty();
     }
   };
 
@@ -151,10 +151,10 @@ class Deadman {
     uint64_t asker;
     ClientId client;
     Message answer;
-    std::optional<DeadmanEntry> before;  // what the entry held, put back if it can't be kept
+    std::optional<FailsafeEntry> before;  // what the entry held, put back if it can't be kept
   };
 
-  Deadman(Engine &engine, uint64_t now_us, DeadmanHooks hooks = {});
+  Failsafe(Engine &engine, uint64_t now_us, FailsafeHooks hooks = {});
 
   // --- the client ---
 
@@ -164,28 +164,28 @@ class Deadman {
                                                     uint64_t now_us);
   // What is held for `client`: entries armed, and reports not acknowledged.
   std::pair<size_t, size_t> counts(const ClientId &client) const;
-  // A session of `client` spoke: its silence starts again, and a firing of its entries under
-  // way stops after the entry being fired.
+  // A session of `client` spoke: its silence starts again, and a triggering of its entries under
+  // way stops after the entry being triggered.
   void heard(const ClientId &client, uint64_t now_us);
   // The answer, or nullopt where it waits for the entry to be kept (`saved`). `asker` is
   // the caller's, handed back with the answer.
   std::optional<Message> arm(const ClientId &client, const Message &msg, uint8_t entries, uint16_t silence_s,
                              uint64_t asker, uint64_t now_us);
   Message disarm(const ClientId &client, uint8_t entry, uint32_t id);
-  Message ack_fired(const ClientId &client, uint8_t entry, uint32_t id);
+  Message ack_triggered(const ClientId &client, uint8_t entry, uint32_t id);
   // What was handed to `save` is written (or, `ok` false, couldn't be): the ARMs waiting
   // for it are answered.
   std::vector<Awaiting> saved(bool ok);
-  // The gateway is stopping: an entry being fired is armed again, and what is armed is
-  // kept, so a restart fires it.
+  // The gateway is stopping: an entry being triggered is armed again, and what is armed is
+  // kept, so a restart triggers it.
   void stop(uint64_t now_us);
-  // A FIRED report for each of `client`'s entries fired and not acknowledged, in entry order.
+  // A TRIGGERED report for each of `client`'s entries triggered and not acknowledged, in entry order.
   std::vector<Message> reports(const ClientId &client, uint64_t now_us) const;
-  // The entries that fired since this was last asked, each with its client: told to its
+  // The entries that triggered since this was last asked, each with its client: told to its
   // sessions at once, as one may be back while an entry was under way.
-  std::vector<std::pair<ClientId, Message>> just_fired(uint64_t now_us);
+  std::vector<std::pair<ClientId, Message>> just_triggered(uint64_t now_us);
 
-  // --- firing ---
+  // --- triggering ---
 
   void tick(uint64_t now_us);
   // A fate or an answer for one of its own requests.
@@ -200,24 +200,24 @@ class Deadman {
   enum class Step : uint8_t { READ, WRITE };
 
   static ArmRefusal refusal_(const Message &msg, uint8_t entries);
-  ArmRefusal fired_refusal_(const ClientId &client, uint8_t entry) const;
+  ArmRefusal triggered_refusal_(const ClientId &client, uint8_t entry) const;
   static Message armed_answer_(uint8_t entry, ArmResult result, uint32_t id, ArmRefusal detail = ArmRefusal::NONE);
   size_t holding_(const ClientId &client) const;
   void forget_(uint64_t now_us);
   void next_(uint64_t now_us);
   void request_(uint8_t token, std::vector<uint8_t> frame, Step step, uint64_t now_us);
-  void done_(const DeadmanOutcome &outcome, uint64_t now_us);
+  void done_(const FailsafeOutcome &outcome, uint64_t now_us);
   void load_(uint64_t now_us);
   void log_(const std::string &text) const;
 
   Engine &engine_;
-  DeadmanHooks hooks_;
+  FailsafeHooks hooks_;
   std::map<ClientId, Client> clients_;
   std::set<ClientId> firing_;
-  std::deque<std::pair<ClientId, DeadmanEntry>> queue_;
-  std::optional<std::pair<ClientId, DeadmanEntry>> current_;
+  std::deque<std::pair<ClientId, FailsafeEntry>> queue_;
+  std::optional<std::pair<ClientId, FailsafeEntry>> current_;
   std::optional<std::pair<uint32_t, Step>> pending_;  // the request in flight for the current entry
-  std::vector<std::pair<ClientId, DeadmanOutcome>> just_fired_;
+  std::vector<std::pair<ClientId, FailsafeOutcome>> just_triggered_;
   std::vector<Awaiting> awaiting_;
   uint32_t next_id_{FIRST_ID};
   bool dirty_{false};

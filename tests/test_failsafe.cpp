@@ -1,4 +1,4 @@
-// The dead-man: what a silent client changed is put back, and only where nobody else has
+// The fail-safe timeout: what a offline client changed is put back, and only where nobody else has
 // changed it since (gateway-protocol.md §15). Each client has its own entries, silence and
 // reports. Case for case as the Python gateway's tests, and an ARM confirmed only once kept.
 
@@ -13,7 +13,7 @@
 using namespace esphome::nibegw;
 using tgw::ArmRefusal;
 using tgw::ArmResult;
-using tgw::FiredOutcome;
+using tgw::TriggeredOutcome;
 using tgw::MessageType;
 using tgw::Tag;
 
@@ -51,8 +51,8 @@ std::vector<uint8_t> nonce() {
 
 // What the gateway keeps through a reboot: shared by the gateways a test restarts.
 struct Store {
-  std::optional<tgw::DeadmanSaved> saved;
-  std::optional<tgw::DeadmanSavedV1> saved_v1;  // what a gateway of revision 4 kept
+  std::optional<tgw::FailsafeSaved> saved;
+  std::optional<tgw::FailsafeSavedV1> saved_v1;  // what a gateway of revision 4 kept
 };
 
 // A gateway: its queues, engine and control port, started at 0.
@@ -77,25 +77,25 @@ struct Gateway {
       std::memcpy(s.psk, psk().data(), 32);
     }
     if (store) {
-      s.deadman.load = [store](tgw::DeadmanSaved &saved) {
+      s.failsafe.load = [store](tgw::FailsafeSaved &saved) {
         if (!store->saved)
           return false;
         saved = *store->saved;
         return true;
       };
-      s.deadman.load_v1 = [store](tgw::DeadmanSavedV1 &saved) {
+      s.failsafe.load_v1 = [store](tgw::FailsafeSavedV1 &saved) {
         if (!store->saved_v1)
           return false;
         saved = *store->saved_v1;
         return true;
       };
-      s.deadman.save = [store](const tgw::DeadmanSaved &saved) { store->saved = saved; };
+      s.failsafe.save = [store](const tgw::FailsafeSaved &saved) { store->saved = saved; };
     }
     control = std::make_unique<tgw::Control>(engine, bus, s);
   }
 
-  const tgw::Deadman &deadman() const {
-    return *control->deadman();
+  const tgw::Failsafe &failsafe() const {
+    return *control->failsafe();
   }
 };
 
@@ -156,7 +156,7 @@ struct Client {
 };
 
 tgw::Option asking(uint16_t seconds = 900, uint8_t entries = 16) {
-  tgw::Option o = tgw::Option::u16(Tag::DEADMAN, seconds);
+  tgw::Option o = tgw::Option::u16(Tag::FAILSAFE, seconds);
   o.value.push_back(entries);
   o.value.push_back(0);
   o.value.push_back(0);
@@ -202,8 +202,8 @@ uint32_t opt(const tgw::Message &m, Tag tag) {
   return o == nullptr ? 0xFFFFFFFF : o->as_uint();
 }
 
-std::vector<uint8_t> deadman_option(const tgw::Message &welcome) {
-  const tgw::Option *o = tgw::find_option(welcome.options, Tag::DEADMAN);
+std::vector<uint8_t> failsafe_option(const tgw::Message &welcome) {
+  const tgw::Option *o = tgw::find_option(welcome.options, Tag::FAILSAFE);
   return o == nullptr ? std::vector<uint8_t>{} : o->value;
 }
 
@@ -283,21 +283,21 @@ bool is_answer(const std::vector<tgw::Message> &replies, ArmResult result, ArmRe
          replies[0].result == static_cast<uint8_t>(result) && replies[0].detail == static_cast<uint16_t>(detail);
 }
 
-bool is_fired(const tgw::Message &m, uint8_t entry, FiredOutcome outcome) {
-  return m.type == MessageType::FIRED && m.entry == entry && m.outcome == static_cast<uint8_t>(outcome);
+bool is_triggered(const tgw::Message &m, uint8_t entry, TriggeredOutcome outcome) {
+  return m.type == MessageType::TRIGGERED && m.entry == entry && m.outcome == static_cast<uint8_t>(outcome);
 }
 
 std::set<uint8_t> armed_numbers(const Gateway &g, const std::vector<uint8_t> &client = THERMAESTRO) {
   std::set<uint8_t> numbers;
-  auto found = g.deadman().clients().find(id(client));
-  if (found != g.deadman().clients().end()) {
+  auto found = g.failsafe().clients().find(id(client));
+  if (found != g.failsafe().clients().end()) {
     for (const auto &[number, entry] : found->second.armed)
       numbers.insert(number);
   }
   return numbers;
 }
 
-// Armed (and kept) at 299 s and silent for 300 s, so fired at 599 s; the gateway gone
+// Armed (and kept) at 299 s and offline for 300 s, so triggered at 599 s; the gateway gone
 // without a word while its read (or, with `past_read`, its write) is still out.
 std::shared_ptr<Store> firing_saved(bool past_read) {
   auto store = std::make_shared<Store>();
@@ -308,20 +308,20 @@ std::shared_ptr<Store> firing_saved(bool past_read) {
   g.control->tick(599 * S);  // the read is queued
   if (past_read)
     pump.cycle(599 * S + 500000, {0x69});  // answered: the write is queued
-  g.control->tick(tgw::Deadman::SAVE_EVERY_US);
+  g.control->tick(tgw::Failsafe::SAVE_EVERY_US);
   CHECK(pump.writes.empty());
   return store;
 }
 
 }  // namespace
 
-TEST(deadman_granted_only_with_a_key_and_when_asked) {
+TEST(failsafe_granted_only_with_a_key_and_when_asked) {
   Gateway g;
   Client granted(g, A, 0, {asking(60, 40)});
-  CHECK(test::hex(deadman_option(granted.welcome)) == test::hex({0x2C, 0x01, 16, 0, 0}));  // 300 s, 16 entries
-  CHECK(opt(granted.welcome, Tag::FEATURES) & tgw::feature::DEADMAN);
+  CHECK(test::hex(failsafe_option(granted.welcome)) == test::hex({0x2C, 0x01, 16, 0, 0}));  // 300 s, 16 entries
+  CHECK(opt(granted.welcome, Tag::FEATURES) & tgw::feature::FAILSAFE);
   Client plain(g, B, 0);
-  CHECK(deadman_option(plain.welcome).empty());
+  CHECK(failsafe_option(plain.welcome).empty());
   CHECK(is_answer(plain.send(arm(), 1), ArmResult::REFUSED, ArmRefusal::NOT_GRANTED));
 
   Gateway keyless(nullptr, false);
@@ -331,12 +331,12 @@ TEST(deadman_granted_only_with_a_key_and_when_asked) {
   hello.options.push_back(asking());
   auto data = tgw::encode(hello);
   auto replies = decoded_to(keyless.control->handle(data.data(), data.size(), A, 0), A);
-  CHECK(replies.size() == 1 && deadman_option(replies[0]).empty());
-  CHECK(!(opt(replies.at(0), Tag::FEATURES) & tgw::feature::DEADMAN));
-  CHECK(keyless.control->deadman() == nullptr);
+  CHECK(replies.size() == 1 && failsafe_option(replies[0]).empty());
+  CHECK(!(opt(replies.at(0), Tag::FEATURES) & tgw::feature::FAILSAFE));
+  CHECK(keyless.control->failsafe() == nullptr);
 }
 
-TEST(deadman_what_arm_refuses) {
+TEST(failsafe_what_arm_refuses) {
   Gateway g;
   Client client(g, A, 0, {asking(900, 4)});
   CHECK(is_answer(client.send(arm(4), 1), ArmResult::REFUSED, ArmRefusal::NO_SUCH_ENTRY));
@@ -354,7 +354,7 @@ TEST(deadman_what_arm_refuses) {
   CHECK(armed.at(0).id == 10 && armed.at(0).gw_time_us == 2);
 }
 
-TEST(deadman_a_silent_client_has_its_change_put_back_and_hears_of_it) {
+TEST(failsafe_a_offline_client_has_its_change_put_back_and_hears_of_it) {
   Gateway g;
   Client client(g, A, 0, {asking()});
   client.send(arm(), 1 * S);
@@ -364,21 +364,21 @@ TEST(deadman_a_silent_client_has_its_change_put_back_and_hears_of_it) {
   pump.run(902 * S, 910 * S);
   CHECK((pump.writes == Writes{{OFFSET, FOUND}}));
   Client back(g, A, 1000 * S, {asking()});
-  CHECK(test::hex(deadman_option(back.welcome)) == test::hex({0x84, 0x03, 16, 0, 1}));
+  CHECK(test::hex(failsafe_option(back.welcome)) == test::hex({0x84, 0x03, 16, 0, 1}));
   CHECK(back.after_welcome.size() == 1);
   if (back.after_welcome.size() == 1) {
-    const auto &fired = back.after_welcome[0];
-    CHECK(is_fired(fired, 0, FiredOutcome::PUT_BACK) && fired.reg == OFFSET);
-    CHECK(fired.fired_us > 900 * S && fired.id == 0);
+    const auto &triggered = back.after_welcome[0];
+    CHECK(is_triggered(triggered, 0, TriggeredOutcome::PUT_BACK) && triggered.reg == OFFSET);
+    CHECK(triggered.triggered_us > 900 * S && triggered.id == 0);
   }
-  CHECK(is_answer(back.send(simple(MessageType::ACK_FIRED, 0, 7), 1001 * S), ArmResult::DISARMED));
+  CHECK(is_answer(back.send(simple(MessageType::ACK_TRIGGERED, 0, 7), 1001 * S), ArmResult::DISARMED));
   Client again(g, A, 1002 * S, {asking()});
   CHECK(again.after_welcome.empty());
   pump.run(1003 * S, 3000 * S, 60 * S);
   CHECK((pump.writes == Writes{{OFFSET, FOUND}}));  // once only
 }
 
-TEST(deadman_a_change_made_by_someone_else_is_never_written_over) {
+TEST(failsafe_a_change_made_by_someone_else_is_never_written_over) {
   Gateway g;
   Client(g, A, 0, {asking()}).send(arm(), 1 * S);
   Pump pump{g, {{OFFSET, 0x0001}}};  // set to +1 at the pump while Thermaestro was away
@@ -388,12 +388,12 @@ TEST(deadman_a_change_made_by_someone_else_is_never_written_over) {
   Client back(g, A, 1000 * S, {asking()});
   CHECK(back.after_welcome.size() == 1);
   if (back.after_welcome.size() == 1) {
-    CHECK(is_fired(back.after_welcome[0], 0, FiredOutcome::SKIPPED));
+    CHECK(is_triggered(back.after_welcome[0], 0, TriggeredOutcome::SKIPPED));
     CHECK(back.after_welcome[0].read == 0x0001);
   }
 }
 
-TEST(deadman_any_message_from_the_client_keeps_it_from_firing_and_disarm_ends_it) {
+TEST(failsafe_any_message_from_the_client_keeps_it_from_triggering_and_disarm_ends_it) {
   Gateway g;
   Client client(g, A, 0, {asking()});
   client.send(arm(), 1 * S);
@@ -408,7 +408,7 @@ TEST(deadman_any_message_from_the_client_keeps_it_from_firing_and_disarm_ends_it
   CHECK(pump.writes.empty());
 }
 
-TEST(deadman_a_client_back_meanwhile_stops_the_firing_after_the_entry_under_way) {
+TEST(failsafe_a_client_back_meanwhile_stops_the_triggering_after_the_entry_under_way) {
   Gateway g;
   Client client(g, A, 0, {asking()});
   client.send(arm(0), 1 * S);
@@ -421,24 +421,24 @@ TEST(deadman_a_client_back_meanwhile_stops_the_firing_after_the_entry_under_way)
   CHECK(armed_numbers(g) == std::set<uint8_t>{1});
 }
 
-TEST(deadman_an_entry_keeps_its_number_until_its_outcome_is_acknowledged) {
-  // Being fired, or fired and not acknowledged, an entry is neither armed anew nor
+TEST(failsafe_an_entry_keeps_its_number_until_its_outcome_is_acknowledged) {
+  // Being triggered, or triggered and not acknowledged, an entry is neither armed anew nor
   // disarmed: a report for it is always for what the client armed last.
   Gateway g;
   Client(g, A, 0, {asking(300)}).send(arm(0), 1 * S);
   Pump pump{g, {{OFFSET, SET}}};
-  g.control->tick(302 * S);  // silent: its read is queued
+  g.control->tick(302 * S);  // offline: its read is queued
   Client back(g, A, 302 * S + 1, {asking(300)});
-  CHECK(is_answer(back.send(arm(0, OFFSET, 0x0003), 303 * S), ArmResult::REFUSED, ArmRefusal::FIRED));
-  CHECK(is_answer(back.send(simple(MessageType::DISARM, 0, 20), 303 * S), ArmResult::REFUSED, ArmRefusal::FIRED));
+  CHECK(is_answer(back.send(arm(0, OFFSET, 0x0003), 303 * S), ArmResult::REFUSED, ArmRefusal::TRIGGERED));
+  CHECK(is_answer(back.send(simple(MessageType::DISARM, 0, 20), 303 * S), ArmResult::REFUSED, ArmRefusal::TRIGGERED));
   pump.run(304 * S, 310 * S);
-  CHECK((pump.writes == Writes{{OFFSET, FOUND}}));  // the firing under way, as it was armed
-  CHECK(is_answer(back.send(arm(0, OFFSET, 0x0003), 311 * S), ArmResult::REFUSED, ArmRefusal::FIRED));
-  CHECK(is_answer(back.send(simple(MessageType::ACK_FIRED, 0, 21), 312 * S), ArmResult::DISARMED));
+  CHECK((pump.writes == Writes{{OFFSET, FOUND}}));  // the triggering under way, as it was armed
+  CHECK(is_answer(back.send(arm(0, OFFSET, 0x0003), 311 * S), ArmResult::REFUSED, ArmRefusal::TRIGGERED));
+  CHECK(is_answer(back.send(simple(MessageType::ACK_TRIGGERED, 0, 21), 312 * S), ArmResult::DISARMED));
   CHECK(is_answer(back.send(arm(0, OFFSET, 0x0003), 313 * S), ArmResult::ARMED));
 }
 
-TEST(deadman_an_entry_that_fires_once_a_client_is_back_is_reported_at_once) {
+TEST(failsafe_an_entry_that_triggers_once_a_client_is_back_is_reported_at_once) {
   // The entry under way as a session starts isn't in its WELCOME: it is reported as it
   // finishes, not only at the next one.
   Gateway g;
@@ -450,15 +450,15 @@ TEST(deadman_an_entry_that_fires_once_a_client_is_back_is_reported_at_once) {
   pump.cycle(303 * S);
   std::vector<tgw::Message> reports;
   for (const auto &m : decoded_to(pump.sent, A)) {
-    if (m.type == MessageType::FIRED)
+    if (m.type == MessageType::TRIGGERED)
       reports.push_back(m);
   }
   CHECK(reports.size() == 1);
   if (reports.size() == 1)
-    CHECK(is_fired(reports[0], 0, FiredOutcome::SKIPPED) && reports[0].read == 0x0001);
+    CHECK(is_triggered(reports[0], 0, TriggeredOutcome::SKIPPED) && reports[0].read == 0x0001);
 }
 
-TEST(deadman_kept_through_a_restart_of_the_gateway) {
+TEST(failsafe_kept_through_a_restart_of_the_gateway) {
   auto store = std::make_shared<Store>();
   {
     Gateway g(store);
@@ -477,7 +477,7 @@ TEST(deadman_kept_through_a_restart_of_the_gateway) {
     pump.run(901 * S, 910 * S);
     CHECK((pump.writes == Writes{{OFFSET, FOUND}}));
   }
-  // Fired and kept at once: a second restart reports it, and doesn't fire it again.
+  // Triggered and kept at once: a second restart reports it, and doesn't trigger it again.
   Gateway again(store);
   Pump pump{again, {{OFFSET, SET}}};
   pump.run(901 * S, 910 * S);
@@ -485,10 +485,10 @@ TEST(deadman_kept_through_a_restart_of_the_gateway) {
   Client back(again, A, 1000 * S, {asking()});
   CHECK(back.after_welcome.size() == 1);
   if (back.after_welcome.size() == 1)
-    CHECK(is_fired(back.after_welcome[0], 0, FiredOutcome::PUT_BACK) && back.after_welcome[0].fired_us == 0);
+    CHECK(is_triggered(back.after_welcome[0], 0, TriggeredOutcome::PUT_BACK) && back.after_welcome[0].triggered_us == 0);
 }
 
-TEST(deadman_stopping_mid_firing_keeps_the_entry_armed) {
+TEST(failsafe_stopping_mid_triggering_keeps_the_entry_armed) {
   auto store = std::make_shared<Store>();
   Gateway g(store);
   Client(g, A, 0, {asking()}).send(arm(), 1 * S);
@@ -499,7 +499,7 @@ TEST(deadman_stopping_mid_firing_keeps_the_entry_armed) {
         store->saved->clients[0].armed[0].number == 0);
 }
 
-TEST(deadman_a_restart_during_a_firing_fires_it_again) {
+TEST(failsafe_a_restart_during_a_triggering_triggers_it_again) {
   for (bool past_read : {false, true}) {
     auto store = firing_saved(past_read);
     Gateway restarted(store);
@@ -509,13 +509,13 @@ TEST(deadman_a_restart_during_a_firing_fires_it_again) {
     Client back(restarted, A, 1000 * S, {asking()});
     CHECK(back.after_welcome.size() == 1);
     if (back.after_welcome.size() == 1)
-      CHECK(is_fired(back.after_welcome[0], 0, FiredOutcome::PUT_BACK));
+      CHECK(is_triggered(back.after_welcome[0], 0, TriggeredOutcome::PUT_BACK));
   }
 }
 
-TEST(deadman_after_a_restart_a_register_already_back_or_changed_isnt_written) {
+TEST(failsafe_after_a_restart_a_register_already_back_or_changed_isnt_written) {
   for (auto [value, outcome] :
-       {std::make_pair(FOUND, FiredOutcome::PUT_BACK), std::make_pair(uint32_t(0x0001), FiredOutcome::SKIPPED)}) {
+       {std::make_pair(FOUND, TriggeredOutcome::PUT_BACK), std::make_pair(uint32_t(0x0001), TriggeredOutcome::SKIPPED)}) {
     auto store = firing_saved(true);
     Gateway restarted(store);
     // The write before the restart went through, or someone set the register meanwhile.
@@ -526,11 +526,11 @@ TEST(deadman_after_a_restart_a_register_already_back_or_changed_isnt_written) {
     Client back(restarted, A, 1000 * S, {asking()});
     CHECK(back.after_welcome.size() == 1);
     if (back.after_welcome.size() == 1)
-      CHECK(is_fired(back.after_welcome[0], 0, outcome) && back.after_welcome[0].read == value);
+      CHECK(is_triggered(back.after_welcome[0], 0, outcome) && back.after_welcome[0].read == value);
   }
 }
 
-TEST(deadman_a_4_byte_entry_compares_both_words) {
+TEST(failsafe_a_4_byte_entry_compares_both_words) {
   Gateway g;
   Client client(g, A, 0, {asking(300)});
   tgw::Message m = arm(0, 47212, 0x00010002, 0x00030004);
@@ -542,19 +542,19 @@ TEST(deadman_a_4_byte_entry_compares_both_words) {
   Client back(g, A, 400 * S, {asking(300)});
   CHECK(back.after_welcome.size() == 1);
   if (back.after_welcome.size() == 1)
-    CHECK(is_fired(back.after_welcome[0], 0, FiredOutcome::SKIPPED) && back.after_welcome[0].read == 0x00050002);
+    CHECK(is_triggered(back.after_welcome[0], 0, TriggeredOutcome::SKIPPED) && back.after_welcome[0].read == 0x00050002);
 }
 
 // --- each client its own ------------------------------------------------------------------
 
-TEST(deadman_granted_only_to_a_client_that_says_who_it_is) {
+TEST(failsafe_granted_only_to_a_client_that_says_who_it_is) {
   Gateway g;
   Client anonymous(g, A, 0, {asking()}, {});
-  CHECK(deadman_option(anonymous.welcome).empty());
+  CHECK(failsafe_option(anonymous.welcome).empty());
   CHECK(is_answer(anonymous.send(arm(), 1 * S), ArmResult::REFUSED, ArmRefusal::NOT_GRANTED));
 }
 
-TEST(deadman_two_clients_entries_of_one_number_are_each_their_own) {
+TEST(failsafe_two_clients_entries_of_one_number_are_each_their_own) {
   Gateway g;
   Client thermaestro(g, A, 0, {asking()});
   Client rig(g, B, 0, {asking()}, RIG);
@@ -566,7 +566,7 @@ TEST(deadman_two_clients_entries_of_one_number_are_each_their_own) {
   CHECK((pump.writes == Writes{{OFFSET, FOUND}}));  // Thermaestro's entry 0: not replaced, not dropped
 }
 
-TEST(deadman_another_client_talking_doesnt_keep_a_silent_ones_entries_from_firing) {
+TEST(failsafe_another_client_talking_doesnt_keep_a_offline_ones_entries_from_firing) {
   Gateway g;
   Client(g, A, 0, {asking()}).send(arm(0), 1 * S);
   Client rig(g, B, 0, {asking()}, RIG);
@@ -579,13 +579,13 @@ TEST(deadman_another_client_talking_doesnt_keep_a_silent_ones_entries_from_firin
   CHECK((pump.writes == Writes{{OFFSET, FOUND}}));  // Thermaestro's, after its own silence; not the rig's
 }
 
-TEST(deadman_a_client_back_from_another_address_is_the_same_client) {
+TEST(failsafe_a_client_back_from_another_address_is_the_same_client) {
   // A restart of Thermaestro binds another port: its entries are still its own.
   Gateway g;
   Client(g, A, 0, {asking()}).send(arm(0), 1 * S);
   Pump pump{g, {{OFFSET, SET}}};
   Client back(g, C, 600 * S, {asking()});
-  CHECK(test::hex(deadman_option(back.welcome)) == test::hex({0x84, 0x03, 16, 1, 0}));  // its entry, held for it
+  CHECK(test::hex(failsafe_option(back.welcome)) == test::hex({0x84, 0x03, 16, 1, 0}));  // its entry, held for it
   pump.run(901 * S, 1400 * S, 60 * S);
   CHECK(pump.writes.empty());  // its silence started again at 600 s
   Client again(g, C, 1401 * S, {asking()});  // its lease ended meanwhile
@@ -594,7 +594,7 @@ TEST(deadman_a_client_back_from_another_address_is_the_same_client) {
   CHECK(pump.writes.empty());
 }
 
-TEST(deadman_a_report_goes_to_its_own_client_only) {
+TEST(failsafe_a_report_goes_to_its_own_client_only) {
   Gateway g;
   Client(g, A, 0, {asking(300)}).send(arm(0), 1 * S);
   Pump pump{g, {{OFFSET, SET}}};
@@ -605,12 +605,12 @@ TEST(deadman_a_report_goes_to_its_own_client_only) {
   }
   CHECK((pump.writes == Writes{{OFFSET, FOUND}}));
   for (const auto &m : decoded_to(pump.sent, B))
-    CHECK(m.type != MessageType::FIRED);
-  rig.send(simple(MessageType::ACK_FIRED, 0, 32), 401 * S);  // the rig's entry 0 has no report: no effect
+    CHECK(m.type != MessageType::TRIGGERED);
+  rig.send(simple(MessageType::ACK_TRIGGERED, 0, 32), 401 * S);  // the rig's entry 0 has no report: no effect
   Client back(g, A, 402 * S, {asking(300)});
   CHECK(back.after_welcome.size() == 1);
   if (back.after_welcome.size() == 1)
-    CHECK(is_fired(back.after_welcome[0], 0, FiredOutcome::PUT_BACK));
+    CHECK(is_triggered(back.after_welcome[0], 0, TriggeredOutcome::PUT_BACK));
   Client rig_again(g, B, 403 * S, {asking()}, RIG);
   CHECK(rig_again.after_welcome.empty());
 }
@@ -619,8 +619,8 @@ namespace {
 
 std::shared_ptr<Store> saved_by_revision_4() {
   auto store = std::make_shared<Store>();
-  tgw::DeadmanSavedV1 v1{};
-  v1.magic = tgw::DeadmanSavedV1::MAGIC;
+  tgw::FailsafeSavedV1 v1{};
+  v1.magic = tgw::FailsafeSavedV1::MAGIC;
   v1.silence_s = 300;
   v1.armed_count = 1;
   auto &a = v1.armed[0];
@@ -636,18 +636,18 @@ std::shared_ptr<Store> saved_by_revision_4() {
 
 }  // namespace
 
-TEST(deadman_what_revision_4_kept_is_the_first_granted_clients) {
+TEST(failsafe_what_revision_4_kept_is_the_first_granted_clients) {
   auto store = saved_by_revision_4();
   Gateway g(store);
   Client first(g, A, 0, {asking(300)});
-  CHECK(test::hex(deadman_option(first.welcome)) == test::hex({0x2C, 0x01, 16, 1, 0}));
+  CHECK(test::hex(failsafe_option(first.welcome)) == test::hex({0x2C, 0x01, 16, 1, 0}));
   CHECK(is_answer(first.send(simple(MessageType::DISARM, 3, 33), 1 * S), ArmResult::DISARMED));
   Pump pump{g, {{OFFSET, SET}}};
   pump.run(2 * S, 2000 * S, 60 * S);
   CHECK(pump.writes.empty());
 }
 
-TEST(deadman_what_revision_4_kept_fires_if_nobody_comes) {
+TEST(failsafe_what_revision_4_kept_triggers_if_nobody_comes) {
   auto store = saved_by_revision_4();
   Gateway g(store);
   Pump pump{g, {{OFFSET, SET}}};
@@ -657,26 +657,26 @@ TEST(deadman_what_revision_4_kept_fires_if_nobody_comes) {
   Client first(g, A, 400 * S, {asking(300)});
   CHECK(first.after_welcome.size() == 1);
   if (first.after_welcome.size() == 1)
-    CHECK(is_fired(first.after_welcome[0], 3, FiredOutcome::PUT_BACK));
+    CHECK(is_triggered(first.after_welcome[0], 3, TriggeredOutcome::PUT_BACK));
 }
 
-TEST(deadman_no_dead_man_for_a_client_past_those_held_for) {
+TEST(failsafe_no_failsafe_for_a_client_past_those_held_for) {
   Gateway g;
-  for (uint8_t n = 0; n < tgw::Deadman::MAX_CLIENTS; n++) {
+  for (uint8_t n = 0; n < tgw::Failsafe::MAX_CLIENTS; n++) {
     Client held(g, A, n * S, {asking()}, std::vector<uint8_t>(16, n));
     held.send(arm(0), n * S + 1);
     held.send(simple(MessageType::BYE), n * S + 2);
   }
   Client late(g, A, 10 * S, {asking()}, std::vector<uint8_t>(16, 0xEE));
-  CHECK(deadman_option(late.welcome).empty());
+  CHECK(failsafe_option(late.welcome).empty());
   Client again(g, B, 11 * S, {asking()}, std::vector<uint8_t>(16, 0));
-  CHECK(!deadman_option(again.welcome).empty());  // one it holds for
+  CHECK(!failsafe_option(again.welcome).empty());  // one it holds for
 }
 
-TEST(deadman_an_arm_past_the_clients_held_for_is_refused) {
+TEST(failsafe_an_arm_past_the_clients_held_for_is_refused) {
   // Granted while there was room, and another took it meanwhile.
   Gateway g;
-  for (uint8_t n = 0; size_t(n) + 1 < tgw::Deadman::MAX_CLIENTS; n++) {
+  for (uint8_t n = 0; size_t(n) + 1 < tgw::Failsafe::MAX_CLIENTS; n++) {
     Client held(g, A, n * S, {asking()}, std::vector<uint8_t>(16, n));
     held.send(arm(0), n * S + 1);
     held.send(simple(MessageType::BYE), n * S + 2);
@@ -687,7 +687,7 @@ TEST(deadman_an_arm_past_the_clients_held_for_is_refused) {
   CHECK(is_answer(second.send(arm(0), 12 * S), ArmResult::REFUSED, ArmRefusal::NO_ROOM));
 }
 
-TEST(deadman_an_arm_is_confirmed_once_it_is_kept) {
+TEST(failsafe_an_arm_is_confirmed_once_it_is_kept) {
   auto store = std::make_shared<Store>();
   Gateway g(store);
   Client client(g, A, 0, {asking()});
@@ -703,7 +703,7 @@ TEST(deadman_an_arm_is_confirmed_once_it_is_kept) {
   CHECK(written(g, A, 2 * S).empty());  // each answered once
 }
 
-TEST(deadman_an_arm_that_cant_be_kept_is_refused_and_not_armed) {
+TEST(failsafe_an_arm_that_cant_be_kept_is_refused_and_not_armed) {
   auto store = std::make_shared<Store>();
   Gateway g(store);
   Client client(g, A, 0, {asking()});
@@ -715,30 +715,30 @@ TEST(deadman_an_arm_that_cant_be_kept_is_refused_and_not_armed) {
   CHECK(pump.writes.empty());  // not armed: the client doesn't make the change
 }
 
-TEST(deadman_a_report_nobody_acknowledges_is_dropped_in_time) {
+TEST(failsafe_a_report_nobody_acknowledges_is_dropped_in_time) {
   Gateway g;
   Client(g, A, 0, {asking(300)}, RIG).send(arm(0), 1 * S);
   Pump pump{g, {{OFFSET, SET}}};
   pump.run(302 * S, 310 * S);
   CHECK((pump.writes == Writes{{OFFSET, FOUND}}));
-  const auto &clients = g.deadman().clients();
+  const auto &clients = g.failsafe().clients();
   CHECK(clients.count(id(RIG)) == 1);
   if (clients.count(id(RIG)) == 0)
     return;
-  uint64_t kept_us = clients.at(id(RIG)).fired.at(0).kept_us;
-  g.control->tick(kept_us + tgw::Deadman::REPORT_KEPT_US - S);
-  CHECK(g.deadman().clients().count(id(RIG)) == 1);
-  g.control->tick(kept_us + tgw::Deadman::REPORT_KEPT_US);
-  CHECK(g.deadman().clients().count(id(RIG)) == 0);  // nothing left for it: forgotten
-  Client back(g, A, kept_us + tgw::Deadman::REPORT_KEPT_US + S, {asking(300)}, RIG);
+  uint64_t kept_us = clients.at(id(RIG)).triggered.at(0).kept_us;
+  g.control->tick(kept_us + tgw::Failsafe::REPORT_KEPT_US - S);
+  CHECK(g.failsafe().clients().count(id(RIG)) == 1);
+  g.control->tick(kept_us + tgw::Failsafe::REPORT_KEPT_US);
+  CHECK(g.failsafe().clients().count(id(RIG)) == 0);  // nothing left for it: forgotten
+  Client back(g, A, kept_us + tgw::Failsafe::REPORT_KEPT_US + S, {asking(300)}, RIG);
   CHECK(back.after_welcome.empty());
 }
 
 // The gateway's loop reads the time once, handles the datagrams that came in at times read
 // after it, and may then tick with the time it read first. A client heard after that time
-// isn't silent, nor is a report kept after it old.
+// isn't offline, nor is a report kept after it old.
 
-TEST(deadman_a_client_heard_after_the_ticks_time_isnt_silent) {
+TEST(failsafe_a_client_heard_after_the_ticks_time_isnt_offline) {
   Gateway g;
   Client client(g, A, 0, {asking()});
   client.send(arm(), 600 * S + 5000);
@@ -750,29 +750,29 @@ TEST(deadman_a_client_heard_after_the_ticks_time_isnt_silent) {
   CHECK(armed_numbers(g) == std::set<uint8_t>{0});
 }
 
-TEST(deadman_a_client_holding_nothing_heard_after_the_ticks_time_isnt_forgotten) {
+TEST(failsafe_a_client_holding_nothing_heard_after_the_ticks_time_isnt_forgotten) {
   Gateway g;
   Client client(g, A, 0, {asking()});
   client.send(simple(MessageType::KEEPALIVE), 600 * S + 5000);
   g.control->tick(600 * S);
-  CHECK(g.deadman().clients().count(id(THERMAESTRO)) == 1);
+  CHECK(g.failsafe().clients().count(id(THERMAESTRO)) == 1);
 }
 
-TEST(deadman_a_report_kept_after_the_ticks_time_isnt_dropped) {
+TEST(failsafe_a_report_kept_after_the_ticks_time_isnt_dropped) {
   Gateway g;
   Client(g, A, 0, {asking(300)}, RIG).send(arm(0), 1 * S);
   Pump pump{g, {{OFFSET, SET}}};
   pump.run(302 * S, 310 * S);
   CHECK((pump.writes == Writes{{OFFSET, FOUND}}));
-  const auto &clients = g.deadman().clients();
-  if (clients.count(id(RIG)) == 0 || clients.at(id(RIG)).fired.count(0) == 0) {
+  const auto &clients = g.failsafe().clients();
+  if (clients.count(id(RIG)) == 0 || clients.at(id(RIG)).triggered.count(0) == 0) {
     CHECK(false);
     return;
   }
-  uint64_t kept_us = clients.at(id(RIG)).fired.at(0).kept_us;
+  uint64_t kept_us = clients.at(id(RIG)).triggered.at(0).kept_us;
   g.control->tick(kept_us - 5000);
-  auto rig = g.deadman().clients().find(id(RIG));
-  CHECK(rig != g.deadman().clients().end() && rig->second.fired.count(0) == 1);
+  auto rig = g.failsafe().clients().find(id(RIG));
+  CHECK(rig != g.failsafe().clients().end() && rig->second.triggered.count(0) == 1);
 }
 
 TEST(since_us_is_never_negative) {

@@ -29,7 +29,7 @@ uint32_t ms_since(uint64_t then_us, uint64_t now_us) {
 Control::Control(Engine &engine, const BusStats &bus, ControlSettings settings)
     : engine_(engine), bus_(bus), settings_(std::move(settings)) {
   if (settings_.has_psk)
-    deadman_ = std::make_unique<Deadman>(engine_, settings_.started_us, settings_.deadman);
+    failsafe_ = std::make_unique<Failsafe>(engine_, settings_.started_us, settings_.failsafe);
 }
 
 // --- datagrams in -------------------------------------------------------------------------
@@ -55,8 +55,8 @@ std::vector<Datagram> Control::handle(const uint8_t *data, size_t len, const Pee
   if (session->has_key && !signature_ok_(*session, d, data, len, now_us, out))
     return out;
   session->expires_us = now_us + session->lease_us;
-  if (session->deadman_entries && deadman_)
-    deadman_->heard(session->client, now_us);
+  if (session->failsafe_entries && failsafe_)
+    failsafe_->heard(session->client, now_us);
   switch (msg.type) {
     case MessageType::KEEPALIVE:
       break;
@@ -78,8 +78,8 @@ std::vector<Datagram> Control::handle(const uint8_t *data, size_t len, const Pee
       break;
     case MessageType::ARM:
     case MessageType::DISARM:
-    case MessageType::ACK_FIRED: {
-      auto answer = deadman_answer_(*session, msg, now_us);
+    case MessageType::ACK_TRIGGERED: {
+      auto answer = failsafe_answer_(*session, msg, now_us);
       if (answer)  // an ARM's waits until its entry is kept
         send_(*session, *answer, out);
       break;
@@ -185,7 +185,7 @@ void Control::hello_(const Decoded &d, const uint8_t *data, size_t len, const Pe
   welcome.gw_time_us = now_us;
   auto &o = welcome.options;
   o.push_back(Option::u32(Tag::BOOT_ID, s.boot_id));
-  o.push_back(Option::u32(Tag::FEATURES, BASE_FEATURES | (s.has_psk ? feature::AUTH | feature::DEADMAN : 0)));
+  o.push_back(Option::u32(Tag::FEATURES, BASE_FEATURES | (s.has_psk ? feature::AUTH | feature::FAILSAFE : 0)));
   if (s.has_psk) {
     uint8_t gateway_nonce[NONCE_LEN];
     if (s.random)
@@ -217,25 +217,25 @@ void Control::hello_(const Decoded &d, const uint8_t *data, size_t len, const Pe
   o.push_back(Option::u16(Tag::LEASE_S, lease_s));
   o.push_back(Option::u16(Tag::HEALTH_INTERVAL_S, health_s));
   std::vector<Message> reports;
-  const Option *asked_deadman = find_option(msg.options, Tag::DEADMAN);
+  const Option *asked_failsafe = find_option(msg.options, Tag::FAILSAFE);
   const Option *client_id = find_option(msg.options, Tag::CLIENT_ID);
-  if (asked_deadman != nullptr && client_id != nullptr && session->has_key && deadman_) {
-    const auto &v = asked_deadman->value;
+  if (asked_failsafe != nullptr && client_id != nullptr && session->has_key && failsafe_) {
+    const auto &v = asked_failsafe->value;
     ClientId client(client_id->value.begin(), client_id->value.end());
-    auto granted_as = deadman_->grant(client, v[0] | (v[1] << 8), v[2], now_us);
+    auto granted_as = failsafe_->grant(client, v[0] | (v[1] << 8), v[2], now_us);
     if (granted_as) {
       auto [seconds, entries] = *granted_as;
-      session->deadman_entries = entries;
-      session->deadman_s = seconds;
+      session->failsafe_entries = entries;
+      session->failsafe_s = seconds;
       session->client = client;
-      deadman_->heard(client, now_us);
-      auto [armed, fired] = deadman_->counts(client);
-      Option granted = Option::u16(Tag::DEADMAN, seconds);
+      failsafe_->heard(client, now_us);
+      auto [armed, triggered] = failsafe_->counts(client);
+      Option granted = Option::u16(Tag::FAILSAFE, seconds);
       granted.value.push_back(entries);
       granted.value.push_back(std::min<size_t>(armed, 0xFF));
-      granted.value.push_back(std::min<size_t>(fired, 0xFF));
+      granted.value.push_back(std::min<size_t>(triggered, 0xFF));
       o.push_back(granted);
-      reports = deadman_->reports(client, now_us);
+      reports = failsafe_->reports(client, now_us);
     }
   }
 
@@ -246,9 +246,9 @@ void Control::hello_(const Decoded &d, const uint8_t *data, size_t len, const Pe
     send_(added, report, out);
 }
 
-std::optional<Message> Control::deadman_answer_(const Session &session, const Message &msg, uint64_t now_us) {
+std::optional<Message> Control::failsafe_answer_(const Session &session, const Message &msg, uint64_t now_us) {
   std::optional<Message> answer;
-  if (!session.deadman_entries || !deadman_) {
+  if (!session.failsafe_entries || !failsafe_) {
     answer.emplace();
     answer->type = MessageType::ARMED;
     answer->id = msg.id;
@@ -256,12 +256,12 @@ std::optional<Message> Control::deadman_answer_(const Session &session, const Me
     answer->result = static_cast<uint8_t>(ArmResult::REFUSED);
     answer->detail = static_cast<uint16_t>(ArmRefusal::NOT_GRANTED);
   } else if (msg.type == MessageType::ARM) {
-    answer = deadman_->arm(session.client, msg, session.deadman_entries, session.deadman_s, asker_(session.addr),
+    answer = failsafe_->arm(session.client, msg, session.failsafe_entries, session.failsafe_s, asker_(session.addr),
                            now_us);
   } else if (msg.type == MessageType::DISARM) {
-    answer = deadman_->disarm(session.client, msg.entry, msg.id);
+    answer = failsafe_->disarm(session.client, msg.entry, msg.id);
   } else {
-    answer = deadman_->ack_fired(session.client, msg.entry, msg.id);
+    answer = failsafe_->ack_triggered(session.client, msg.entry, msg.id);
   }
   if (answer)
     answer->gw_time_us = now_us;
@@ -270,9 +270,9 @@ std::optional<Message> Control::deadman_answer_(const Session &session, const Me
 
 std::vector<Datagram> Control::saved(bool ok, uint64_t now_us) {
   std::vector<Datagram> out;
-  if (!deadman_)
+  if (!failsafe_)
     return out;
-  for (auto &waiting : deadman_->saved(ok)) {
+  for (auto &waiting : failsafe_->saved(ok)) {
     // To the session that asked, if it is still there: one that went meanwhile sends the
     // ARM again in its next, and learns then.
     for (auto &[addr, session] : sessions_) {
@@ -315,8 +315,8 @@ std::vector<Datagram> Control::on_exchange(const Exchange &exchange) {
 std::vector<Datagram> Control::tick(uint64_t now_us) {
   std::vector<Datagram> out;
   engine_.tick(now_us);
-  if (deadman_)
-    deadman_->tick(now_us);
+  if (failsafe_)
+    failsafe_->tick(now_us);
   std::vector<Peer> expired;
   for (const auto &[addr, session] : sessions_) {
     if (session->expires_us <= now_us)
@@ -324,7 +324,7 @@ std::vector<Datagram> Control::tick(uint64_t now_us) {
   }
   for (const auto &addr : expired)
     end_(addr);
-  bool active = bus_.last_byte_us != 0 && since_us(now_us, bus_.last_byte_us) < SILENT_AFTER_US;
+  bool active = bus_.last_byte_us != 0 && since_us(now_us, bus_.last_byte_us) < OFFLINE_AFTER_US;
   bool changed = active != bus_active_;
   bus_active_ = active;
   for (auto &[addr, session] : sessions_) {
@@ -343,8 +343,8 @@ std::vector<Datagram> Control::tick(uint64_t now_us) {
 
 std::vector<Datagram> Control::shutdown(uint64_t now_us) {
   std::vector<Datagram> out;
-  if (deadman_)
-    deadman_->stop(now_us);
+  if (failsafe_)
+    failsafe_->stop(now_us);
   engine_.shutdown(now_us);
   flush_(out, now_us);
   return out;
@@ -394,7 +394,7 @@ Message Control::health_(Session &session, uint64_t now_us) {
   auto &o = health.options;
   o.push_back(Option::u32(Tag::BOOT_ID, settings_.boot_id));
   o.push_back(Option::u32(Tag::UPTIME_S, uptime_s_(now_us)));
-  o.push_back(Option::u8(Tag::BUS_STATE, static_cast<uint8_t>(bus_active_ ? BusState::ACTIVE : BusState::SILENT)));
+  o.push_back(Option::u8(Tag::BUS_STATE, static_cast<uint8_t>(bus_active_ ? BusState::ACTIVE : BusState::OFFLINE)));
   if (b.last_byte_us != 0)
     o.push_back(Option::u32(Tag::MS_SINCE_LAST_BYTE, ms_since(b.last_byte_us, now_us)));
   if (b.last_token_us != 0)
@@ -444,11 +444,11 @@ Message Control::health_(Session &session, uint64_t now_us) {
 }
 
 void Control::flush_(std::vector<Datagram> &out, uint64_t now_us) {
-  // The dead-man's own fates and answers may make it ask for more: until none is left.
+  // The fail-safe timeout's own fates and answers may make it ask for more: until none is left.
   for (auto items = engine_.take_outbox(); !items.empty(); items = engine_.take_outbox()) {
     for (auto &item : items) {
-      if (deadman_ && item.client == deadman_.get()) {
-        deadman_->on_message(item.message, now_us);
+      if (failsafe_ && item.client == failsafe_.get()) {
+        failsafe_->on_message(item.message, now_us);
         continue;
       }
       for (auto &[addr, session] : sessions_) {
@@ -459,11 +459,11 @@ void Control::flush_(std::vector<Datagram> &out, uint64_t now_us) {
       }
     }
   }
-  if (!deadman_)
+  if (!failsafe_)
     return;
-  for (const auto &[client, report] : deadman_->just_fired(now_us)) {
+  for (const auto &[client, report] : failsafe_->just_triggered(now_us)) {
     for (auto &[addr, session] : sessions_) {
-      if (session->deadman_entries && session->client == client)
+      if (session->failsafe_entries && session->client == client)
         send_(*session, report, out);
     }
   }

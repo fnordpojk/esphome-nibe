@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-#include "TgwDeadman.h"
+#include "TgwFailsafe.h"
 #include "TgwEngine.h"
 #include "TgwProtocol.h"
 
@@ -22,7 +22,7 @@
 // With a pre-shared key, authentication comes before anything else: a sender without a
 // session only ever hears `auth_required` or `auth_failed`, and every message of an
 // authenticated session is signed with its session key, in both directions. Only then is
-// the dead-man granted (TgwDeadman.h), and only to a session that says which client it is:
+// the fail-safe timeout granted (TgwFailsafe.h), and only to a session that says which client it is:
 // it may arm entries of that client's, and the silence watched for is that client's.
 
 namespace esphome {
@@ -78,7 +78,7 @@ struct ControlSettings {
   std::string impl_version;
   std::function<void(uint8_t *, size_t)> random;               // fills a buffer with random bytes
   std::function<void(std::vector<Option> &)> platform_health;  // e.g. WIFI_RSSI, FREE_HEAP
-  DeadmanHooks deadman;  // where the dead-man keeps what is armed through a reboot, and logs
+  FailsafeHooks failsafe;  // where the fail-safe timeout keeps what is armed through a reboot, and logs
 };
 
 struct ControlStats {
@@ -92,7 +92,7 @@ class Control {
  public:
   static constexpr uint16_t LEASE_MIN_S = 10, LEASE_DEFAULT_S = 120, LEASE_MAX_S = 600;
   static constexpr uint16_t HEALTH_MIN_S = 1, HEALTH_DEFAULT_S = 10, HEALTH_MAX_S = 3600;
-  static constexpr uint64_t SILENT_AFTER_US = 5000000;
+  static constexpr uint64_t OFFLINE_AFTER_US = 5000000;
   static constexpr uint64_t ERROR_INTERVAL_US = 1000000;
 
   Control(Engine &engine, const BusStats &bus, ControlSettings settings);
@@ -100,10 +100,10 @@ class Control {
   std::vector<Datagram> handle(const uint8_t *data, size_t len, const Peer &from, uint64_t now_us);
   std::vector<Datagram> on_exchange(const Exchange &exchange);
   std::vector<Datagram> tick(uint64_t now_us);
-  // The gateway is stopping: report the queued requests as dropped. The dead-man keeps
-  // what it hasn't fired yet, for after the restart.
+  // The gateway is stopping: report the queued requests as dropped. The fail-safe timeout keeps
+  // what it hasn't triggered yet, for after the restart.
   std::vector<Datagram> shutdown(uint64_t now_us);
-  // What the dead-man handed to its `save` hook is written (`ok`), or couldn't be: the ARMs
+  // What the fail-safe timeout handed to its `save` hook is written (`ok`), or couldn't be: the ARMs
   // waiting for it are answered.
   std::vector<Datagram> saved(bool ok, uint64_t now_us);
   void note_loop_gap(uint32_t gap_ms);
@@ -114,8 +114,8 @@ class Control {
   }
   bool has_frame_subscribers() const;
   // Only with a key: without one, anyone could arm writes. nullptr otherwise.
-  const Deadman *deadman() const {
-    return deadman_.get();
+  const Failsafe *failsafe() const {
+    return failsafe_.get();
   }
 
   ControlStats stats;
@@ -135,8 +135,8 @@ class Control {
     uint32_t event_seq{0};
     uint32_t loop_gap_max_ms{0};
     uint32_t reply_prep_max_us{0};
-    uint8_t deadman_entries{0};  // the dead-man's entries granted to it; 0 if it wasn't
-    uint16_t deadman_s{0};       // the silence granted to it
+    uint8_t failsafe_entries{0};  // the fail-safe timeout's entries granted to it; 0 if it wasn't
+    uint16_t failsafe_s{0};       // the silence granted to it
     ClientId client;             // the client it said it is (CLIENT_ID), whose entries it may arm
   };
 
@@ -151,7 +151,7 @@ class Control {
                      std::vector<Datagram> &out);
   Message health_(Session &session, uint64_t now_us);
   Origin origin_(const Exchange &exchange, const std::optional<RequestMeta> &replied, const Session &session) const;
-  std::optional<Message> deadman_answer_(const Session &session, const Message &msg, uint64_t now_us);
+  std::optional<Message> failsafe_answer_(const Session &session, const Message &msg, uint64_t now_us);
   void flush_(std::vector<Datagram> &out, uint64_t now_us);
   void send_(Session &session, const Message &msg, std::vector<Datagram> &out);
   void error_(const Peer &to, Session *session, ErrorCode code, uint32_t id, uint64_t now_us,
@@ -165,7 +165,7 @@ class Control {
   std::map<Peer, std::unique_ptr<Session>> sessions_;
   std::map<Peer, uint64_t> last_error_us_;
   bool bus_active_{false};
-  std::unique_ptr<Deadman> deadman_;
+  std::unique_ptr<Failsafe> failsafe_;
 };
 
 }  // namespace tgw

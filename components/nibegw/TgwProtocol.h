@@ -44,12 +44,12 @@ enum class MessageType : uint8_t {
   CANCEL = 0x11,
   ARM = 0x20,
   DISARM = 0x21,
-  ACK_FIRED = 0x22,
+  ACK_TRIGGERED = 0x22,
   WELCOME = 0x81,
   FATE = 0x90,
   ANSWER = 0x91,
   ARMED = 0x92,
-  FIRED = 0x93,
+  TRIGGERED = 0x93,
   FRAME = 0xA0,
   HEALTH = 0xB0,
   ERROR = 0xE0,
@@ -92,9 +92,9 @@ enum class ErrorCode : uint16_t {
   UNKNOWN_REQUEST,
 };
 
-enum class BusState : uint8_t { SILENT = 0, ACTIVE = 1 };
+enum class BusState : uint8_t { OFFLINE = 0, ACTIVE = 1 };
 
-// The dead-man's codes (§7.10).
+// The fail-safe timeout's codes (§7.10).
 enum class ArmResult : uint8_t { ARMED = 1, DISARMED, REFUSED };
 
 enum class ArmRefusal : uint16_t {
@@ -104,12 +104,12 @@ enum class ArmRefusal : uint16_t {
   INVALID_FRAME,
   REGISTER_MISMATCH,
   BAD_WIDTH,
-  FIRED,     // the entry is being fired, or its outcome isn't acknowledged yet
+  TRIGGERED,     // the entry is being triggered, or its outcome isn't acknowledged yet
   NO_ROOM,   // entries are held for as many other clients as there is room for
   NOT_KEPT,  // the entry couldn't be saved, so it isn't armed
 };
 
-enum class FiredOutcome : uint8_t { PUT_BACK = 1, REFUSED, SKIPPED, NO_ANSWER };
+enum class TriggeredOutcome : uint8_t { PUT_BACK = 1, REFUSED, SKIPPED, NO_ANSWER };
 
 namespace subscription {
 static constexpr uint32_t FRAMES_ALL = 1 << 0;
@@ -125,7 +125,7 @@ static constexpr uint32_t HEALTH = 1 << 3;
 static constexpr uint32_t PRIORITY = 1 << 4;
 static constexpr uint32_t TTL = 1 << 5;
 static constexpr uint32_t AUTH = 1 << 6;
-static constexpr uint32_t DEADMAN = 1 << 7;
+static constexpr uint32_t FAILSAFE = 1 << 7;
 }  // namespace feature
 
 namespace request_flag {
@@ -180,7 +180,7 @@ enum class Tag : uint16_t {
   REPLAYS_REJECTED = 0x0317,
   WIFI_RSSI = 0x0318,
   FREE_HEAP = 0x0319,
-  DEADMAN = 0x0801,  // u16 deadman_s, u8 entries, u8 armed, u8 fired
+  FAILSAFE = 0x0801,  // u16 failsafe_s, u8 entries, u8 armed, u8 triggered
 };
 
 struct Option {
@@ -230,7 +230,7 @@ struct Message {
   uint8_t stage{0};
   uint16_t detail{0};
   uint64_t stage_time_us{0};
-  // ARM, DISARM, ACK_FIRED, ARMED and FIRED
+  // ARM, DISARM, ACK_TRIGGERED, ARMED and TRIGGERED
   uint8_t entry{0};
   uint8_t width{0};
   uint16_t reg{0};  // the field `register`
@@ -238,7 +238,7 @@ struct Message {
   uint8_t result{0};
   uint8_t outcome{0};
   uint32_t read{0};
-  uint64_t fired_us{0};
+  uint64_t triggered_us{0};
   // ANSWER
   uint8_t status{0};
   // FRAME

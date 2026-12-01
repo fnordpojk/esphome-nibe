@@ -196,7 +196,7 @@ ports, which stay exactly as they are:
 - clients can subscribe to all frames or their own, and to health counters (bus silence,
   CRC errors, NAKs, queue depths, the longest loop stall);
 - with a pre-shared key, every message is authenticated;
-- with a key, a dead-man: a client arms what it changed, and once it has been silent for
+- with a key, a fail-safe timeout: a client arms what it changed, and once it has been offline for
   its chosen time (15 minutes by default), the gateway reads each register and writes the
   client's earlier value back, but only where the register still holds what the client
   wrote. What it did is reported when the client returns. Each client, known by the id it
@@ -216,7 +216,7 @@ nibegw:
     answer_timeout: 5s
 ```
 
-The specification is [Thermaestro's gateway protocol](https://github.com/fnordpojk/thermaestro/blob/main/docs/gateway-protocol.md). The codec, request bookkeeping, sessions and dead-man are
+The specification is [Thermaestro's gateway protocol](https://github.com/fnordpojk/thermaestro/blob/main/docs/gateway-protocol.md). The codec, request bookkeeping, sessions and fail-safe timeout are
 platform-free and tested on a host against the protocol's shared byte-sequence test vectors
 and a simulated pump: `make -C tests`.
 

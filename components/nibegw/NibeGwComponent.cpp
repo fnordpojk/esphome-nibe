@@ -292,12 +292,12 @@ void NibeGwComponent::loop() {
 
 void NibeGwComponent::on_shutdown() {
 #ifdef USE_NIBEGW_THERMAESTRO
-  // Queued protocol requests are reported as dropped; the dead-man keeps what it hasn't
-  // fired yet, an entry under way included, for after the restart.
+  // Queued protocol requests are reported as dropped; the fail-safe timeout keeps what it hasn't
+  // triggered yet, an entry under way included, for after the restart.
   if (tgw_ && tgw_->control) {
     send_thermaestro_(tgw_->control->shutdown(now_us_()));
-    if (tgw_->deadman_unsynced) {
-      tgw_->deadman_unsynced = false;
+    if (tgw_->failsafe_unsynced) {
+      tgw_->failsafe_unsynced = false;
       global_preferences->sync();
     }
   }
@@ -356,22 +356,23 @@ void NibeGwComponent::setup_thermaestro_() {
 #endif
   };
   if (s.has_psk) {
-    // The dead-man saves an ARM at once, entries as they fire, and a disarm or an
+    // The fail-safe timeout saves an ARM at once, entries as they trigger, and a disarm or an
     // acknowledgment within ten minutes. Each save goes to flash on the next pass with no
     // telegram under way, so a flash write never holds up a reply to the pump; an ARM is
-    // confirmed once it is written. A reboot before a firing is written fires the entry
-    // again, and its read shows that it is back already.
-    t.deadman_saved = global_preferences->make_preference<tgw::DeadmanSaved>(
+    // confirmed once it is written. A reboot before a triggering is written triggers the entry
+    // again, and its read shows that it is back already. The keys keep the names the entries
+    // were first saved under: another name would be another slot, and what is armed would be lost.
+    t.failsafe_saved =global_preferences->make_preference<tgw::FailsafeSaved>(
         fnv1_hash("nibegw_thermaestro_deadman_clients"), true);
-    t.deadman_saved_v1 =
-        global_preferences->make_preference<tgw::DeadmanSavedV1>(fnv1_hash("nibegw_thermaestro_deadman"), true);
-    s.deadman.load = [&t](tgw::DeadmanSaved &saved) { return t.deadman_saved.load(&saved); };
-    s.deadman.load_v1 = [&t](tgw::DeadmanSavedV1 &saved) { return t.deadman_saved_v1.load(&saved); };
-    s.deadman.save = [&t](const tgw::DeadmanSaved &saved) {
-      t.deadman_saved.save(&saved);
-      t.deadman_unsynced = true;
+    t.failsafe_saved_v1 =
+        global_preferences->make_preference<tgw::FailsafeSavedV1>(fnv1_hash("nibegw_thermaestro_deadman"), true);
+    s.failsafe.load = [&t](tgw::FailsafeSaved &saved) { return t.failsafe_saved.load(&saved); };
+    s.failsafe.load_v1 = [&t](tgw::FailsafeSavedV1 &saved) { return t.failsafe_saved_v1.load(&saved); };
+    s.failsafe.save = [&t](const tgw::FailsafeSaved &saved) {
+      t.failsafe_saved.save(&saved);
+      t.failsafe_unsynced = true;
     };
-    s.deadman.log = [](const std::string &text) { ESP_LOGW(TAG, "%s", text.c_str()); };
+    s.failsafe.log = [](const std::string &text) { ESP_LOGW(TAG, "%s", text.c_str()); };
   }
   t.control = std::make_unique<tgw::Control>(*t.engine, t.bus, s);
   ESP_LOGI(TAG, "Thermaestro gateway protocol on port %d, boot id %08x", t.port, (unsigned) s.boot_id);
@@ -427,8 +428,8 @@ void NibeGwComponent::run_thermaestro_() {
     send_thermaestro_(t.control->tick(tick_us));
   }
 
-  if (t.deadman_unsynced && !gw_->messageStillOnProgress()) {
-    t.deadman_unsynced = false;
+  if (t.failsafe_unsynced && !gw_->messageStillOnProgress()) {
+    t.failsafe_unsynced = false;
     bool ok = global_preferences->sync();
     send_thermaestro_(t.control->saved(ok, now_us_()));
   }

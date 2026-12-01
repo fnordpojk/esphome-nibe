@@ -8,7 +8,7 @@ PYTHON ?= python3
 COMPONENT := ../components/nibegw
 SOURCES := main.cpp sha256.cpp $(wildcard test_*.cpp) \
 	$(COMPONENT)/TgwProtocol.cpp $(COMPONENT)/TgwCrypto.cpp \
-	$(COMPONENT)/TgwEngine.cpp $(COMPONENT)/TgwControl.cpp $(COMPONENT)/TgwDeadman.cpp
+	$(COMPONENT)/TgwEngine.cpp $(COMPONENT)/TgwControl.cpp $(COMPONENT)/TgwFailsafe.cpp
 
 .PHONY: test clean
 test: build/tests

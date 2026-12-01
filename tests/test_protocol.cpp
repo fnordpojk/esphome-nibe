@@ -72,7 +72,7 @@ std::string differences(const tgw::Message &a, const tgw::Message &b) {
   field("result", a.result, b.result);
   field("outcome", a.outcome, b.outcome);
   field("read", a.read, b.read);
-  field("fired_us", a.fired_us, b.fired_us);
+  field("triggered_us", a.triggered_us, b.triggered_us);
   if (a.frame != b.frame)
     out += "frame " + test::hex(a.frame) + " != " + test::hex(b.frame) + "; ";
   if (a.options.size() != b.options.size()) {
