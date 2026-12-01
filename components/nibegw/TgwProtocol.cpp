@@ -84,7 +84,7 @@ constexpr Spec SPECS[] = {
     fixed(Tag::NAKS_SENT, 4),
     fixed(Tag::INVALID_BYTES, 4),
     fixed(Tag::PUMP_NAKS, 4),
-    fixed(Tag::NO_ACK_SEEN, 4),
+    fixed(Tag::NO_ACK_OBSERVED, 4),
     fixed(Tag::TOKENS_WITH_REPLY, 4),
     fixed(Tag::TOKENS_ACK_ONLY, 4),
     fixed(Tag::DROPS, 6, true),

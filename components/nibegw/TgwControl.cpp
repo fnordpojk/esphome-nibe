@@ -405,7 +405,7 @@ Message Control::health_(Session &session, uint64_t now_us) {
   if (b.counts_invalid_bytes)
     o.push_back(Option::u32(Tag::INVALID_BYTES, b.invalid_bytes));
   o.push_back(Option::u32(Tag::PUMP_NAKS, b.pump_naks));
-  o.push_back(Option::u32(Tag::NO_ACK_SEEN, b.no_ack_seen));
+  o.push_back(Option::u32(Tag::NO_ACK_OBSERVED, b.no_ack_observed));
   o.push_back(Option::u32(Tag::TOKENS_WITH_REPLY, b.tokens_with_reply));
   o.push_back(Option::u32(Tag::TOKENS_ACK_ONLY, b.tokens_ack_only));
   for (size_t reason = 0; reason < e.drops.size(); reason++) {

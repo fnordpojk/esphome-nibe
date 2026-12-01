@@ -708,7 +708,7 @@ TEST(failsafe_an_arm_that_cant_be_kept_is_refused_and_not_armed) {
   Gateway g(store);
   Client client(g, A, 0, {asking()});
   client.send(arm(0), 1 * S);
-  CHECK(is_answer(written(g, A, 1 * S + 20000, false), ArmResult::REFUSED, ArmRefusal::NOT_KEPT));
+  CHECK(is_answer(written(g, A, 1 * S + 20000, false), ArmResult::REFUSED, ArmRefusal::NOT_STORED));
   CHECK(armed_numbers(g).empty());
   Pump pump{g, {{OFFSET, SET}}};
   pump.run(901 * S, 910 * S);
@@ -725,12 +725,12 @@ TEST(failsafe_a_report_nobody_acknowledges_is_dropped_in_time) {
   CHECK(clients.count(id(RIG)) == 1);
   if (clients.count(id(RIG)) == 0)
     return;
-  uint64_t kept_us = clients.at(id(RIG)).triggered.at(0).kept_us;
-  g.control->tick(kept_us + tgw::Failsafe::REPORT_KEPT_US - S);
+  uint64_t stored_us = clients.at(id(RIG)).triggered.at(0).stored_us;
+  g.control->tick(stored_us + tgw::Failsafe::REPORT_KEPT_US - S);
   CHECK(g.failsafe().clients().count(id(RIG)) == 1);
-  g.control->tick(kept_us + tgw::Failsafe::REPORT_KEPT_US);
+  g.control->tick(stored_us + tgw::Failsafe::REPORT_KEPT_US);
   CHECK(g.failsafe().clients().count(id(RIG)) == 0);  // nothing left for it: forgotten
-  Client back(g, A, kept_us + tgw::Failsafe::REPORT_KEPT_US + S, {asking(300)}, RIG);
+  Client back(g, A, stored_us + tgw::Failsafe::REPORT_KEPT_US + S, {asking(300)}, RIG);
   CHECK(back.after_welcome.empty());
 }
 
@@ -769,8 +769,8 @@ TEST(failsafe_a_report_kept_after_the_ticks_time_isnt_dropped) {
     CHECK(false);
     return;
   }
-  uint64_t kept_us = clients.at(id(RIG)).triggered.at(0).kept_us;
-  g.control->tick(kept_us - 5000);
+  uint64_t stored_us = clients.at(id(RIG)).triggered.at(0).stored_us;
+  g.control->tick(stored_us - 5000);
   auto rig = g.failsafe().clients().find(id(RIG));
   CHECK(rig != g.failsafe().clients().end() && rig->second.triggered.count(0) == 1);
 }

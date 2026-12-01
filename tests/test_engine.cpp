@@ -240,7 +240,7 @@ TEST(engine_sent_then_acked_by_the_pump) {
   CHECK(!out.empty() && out[0].message.stage_time_us == 1000000);
 }
 
-TEST(engine_pump_nak_and_no_ack_seen) {
+TEST(engine_pump_nak_and_no_ack_observed) {
   Fixture f;
   f.e.submit(A, read(1), 0);
   f.e.submit(A, read(2, 40004), 0);
@@ -251,7 +251,7 @@ TEST(engine_pump_nak_and_no_ack_seen) {
   bool nak = false, no_ack = false;
   for (const auto &[client, id, stage, detail] : out) {
     nak = nak || (id == 1 && stage == Stage::PUMP_NAK);
-    no_ack = no_ack || (id == 2 && stage == Stage::NO_ACK_SEEN);
+    no_ack = no_ack || (id == 2 && stage == Stage::NO_ACK_OBSERVED);
   }
   CHECK(nak);
   CHECK(no_ack);

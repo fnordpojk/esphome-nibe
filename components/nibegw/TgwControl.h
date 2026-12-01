@@ -52,7 +52,7 @@ struct BusStats {
   uint32_t crc_errors{0};
   uint32_t naks_sent{0};
   uint32_t pump_naks{0};
-  uint32_t no_ack_seen{0};
+  uint32_t no_ack_observed{0};
   uint32_t tokens_with_reply{0};
   uint32_t tokens_ack_only{0};
   bool counts_invalid_bytes{false};  // NibeGw doesn't report them, so they are left out

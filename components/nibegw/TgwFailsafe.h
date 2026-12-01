@@ -58,7 +58,7 @@ struct FailsafeOutcome {
   uint16_t reg{0};
   uint32_t read{0};
   uint64_t triggered_us{0};  // 0 when it triggered before the gateway restarted
-  uint64_t kept_us{0};   // when it was kept, on this boot's clock
+  uint64_t stored_us{0};   // when it was kept, on this boot's clock
 };
 
 // What a gateway of registry revision 4 kept: one set of entries, no clients.

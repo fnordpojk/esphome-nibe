@@ -455,7 +455,7 @@ void NibeGwComponent::thermaestro_exchange_(const uint8_t *data, int len) {
     if (replied && exchange.trailer == tgw::bus::NAK_BYTE) {
       b.pump_naks++;
     } else if (replied && exchange.trailer < 0) {
-      b.no_ack_seen++;
+      b.no_ack_observed++;
     }
   } else if (exchange.telegram_len != 0 && size_t(len) >= exchange.telegram_len) {
     b.crc_errors++;

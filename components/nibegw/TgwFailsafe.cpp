@@ -189,7 +189,7 @@ std::vector<Failsafe::Awaiting> Failsafe::saved(bool ok) {
         known->second.armed.erase(it->answer.entry);
     }
     it->answer.result = static_cast<uint8_t>(ArmResult::REFUSED);
-    it->answer.detail = static_cast<uint16_t>(ArmRefusal::NOT_KEPT);
+    it->answer.detail = static_cast<uint16_t>(ArmRefusal::NOT_STORED);
   }
   log_("fail-safe timeout: what was armed couldn't be saved");
   dirty_ = true;
@@ -311,7 +311,7 @@ void Failsafe::tick(uint64_t now_us) {
 void Failsafe::forget_(uint64_t now_us) {
   for (auto &[client, known] : clients_) {
     for (auto it = known.triggered.begin(); it != known.triggered.end();) {
-      if (since_us(now_us, it->second.kept_us) >= REPORT_KEPT_US) {
+      if (since_us(now_us, it->second.stored_us) >= REPORT_KEPT_US) {
         log_("fail-safe timeout: entry " + std::to_string(it->first) + "'s report was never acknowledged");
         it = known.triggered.erase(it);
         dirty_ = true;
@@ -422,13 +422,13 @@ void Failsafe::done_(const FailsafeOutcome &outcome, uint64_t now_us) {
   ClientId client = current_->first;
   log_("fail-safe timeout: entry " + std::to_string(outcome.entry) + " (" + std::to_string(outcome.reg) +
        "): " + outcome_name(outcome.outcome));
-  FailsafeOutcome kept = outcome;
-  kept.triggered_us = now_us;
-  kept.kept_us = now_us;
+  FailsafeOutcome stored = outcome;
+  stored.triggered_us = now_us;
+  stored.stored_us = now_us;
   auto known = clients_.find(client);
   if (known != clients_.end())
-    known->second.triggered[kept.entry] = kept;
-  just_triggered_.emplace_back(client, kept);
+    known->second.triggered[stored.entry] = stored;
+  just_triggered_.emplace_back(client, stored);
   current_.reset();
   pending_.reset();
   dirty_ = true;

@@ -55,7 +55,7 @@ enum class MessageType : uint8_t {
   ERROR = 0xE0,
 };
 
-enum class Stage : uint8_t { QUEUED = 1, SENT, PUMP_ACK, PUMP_NAK, NO_ACK_SEEN, DROPPED };
+enum class Stage : uint8_t { QUEUED = 1, SENT, PUMP_ACK, PUMP_NAK, NO_ACK_OBSERVED, DROPPED };
 
 enum class DropReason : uint16_t {
   INVALID_FRAME = 1,
@@ -106,7 +106,7 @@ enum class ArmRefusal : uint16_t {
   BAD_WIDTH,
   TRIGGERED,     // the entry is being triggered, or its outcome isn't acknowledged yet
   NO_ROOM,   // entries are held for as many other clients as there is room for
-  NOT_KEPT,  // the entry couldn't be saved, so it isn't armed
+  NOT_STORED,  // the entry couldn't be saved, so it isn't armed
 };
 
 enum class TriggeredOutcome : uint8_t { PUT_BACK = 1, REFUSED, SKIPPED, NO_ANSWER };
@@ -163,7 +163,7 @@ enum class Tag : uint16_t {
   NAKS_SENT = 0x0306,
   INVALID_BYTES = 0x0307,
   PUMP_NAKS = 0x0308,
-  NO_ACK_SEEN = 0x0309,
+  NO_ACK_OBSERVED = 0x0309,
   TOKENS_WITH_REPLY = 0x030A,
   TOKENS_ACK_ONLY = 0x030B,
   DROPS = 0x030C,

@@ -210,7 +210,7 @@ std::optional<RequestMeta> Engine::on_exchange(const Exchange &exchange) {
     replied = sent.meta;
     Stage stage = exchange.trailer == bus::ACK_BYTE   ? Stage::PUMP_ACK
                   : exchange.trailer == bus::NAK_BYTE ? Stage::PUMP_NAK
-                                                      : Stage::NO_ACK_SEEN;
+                                                      : Stage::NO_ACK_OBSERVED;
     fate_(sent.meta, stage, now);
     if (stage != Stage::PUMP_NAK) {
       request_key_type key{exchange.address, exchange.command};
