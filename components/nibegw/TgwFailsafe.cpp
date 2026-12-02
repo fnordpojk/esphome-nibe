@@ -147,8 +147,7 @@ std::optional<Message> Failsafe::arm(const ClientId &client, const Message &msg,
   if (refusal == ArmRefusal::NONE)
     refusal = triggered_refusal_(client, msg.entry);
   auto known = clients_.find(client);
-  if (refusal == ArmRefusal::NONE && (known == clients_.end() || !known->second.holds()) &&
-      holding_(client) >= MAX_CLIENTS)
+  if (refusal == ArmRefusal::NONE && !occupies_(client) && holding_(client) >= MAX_CLIENTS)
     refusal = ArmRefusal::NO_ROOM;
   if (refusal != ArmRefusal::NONE)
     return armed_answer_(msg.entry, ArmResult::REFUSED, msg.id, refusal);
@@ -255,11 +254,20 @@ std::vector<std::pair<ClientId, Message>> Failsafe::just_triggered(uint64_t now_
   return out;
 }
 
-// How many other clients the gateway holds entries or reports for.
+// Whether the gateway holds something for `client`: an entry armed, a report, or the entry being
+// triggered, which is neither until its outcome is kept, but is saved as armed meanwhile.
+bool Failsafe::occupies_(const ClientId &client) const {
+  auto known = clients_.find(client);
+  if (known != clients_.end() && known->second.holds())
+    return true;
+  return current_ && current_->first == client;
+}
+
+// How many other clients the gateway holds something for.
 size_t Failsafe::holding_(const ClientId &client) const {
   size_t n = 0;
   for (const auto &[c, known] : clients_) {
-    if (c != client && known.holds())
+    if (c != client && occupies_(c))
       n++;
   }
   return n;

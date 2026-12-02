@@ -202,6 +202,7 @@ class Failsafe {
   static ArmRefusal refusal_(const Message &msg, uint8_t entries);
   ArmRefusal triggered_refusal_(const ClientId &client, uint8_t entry) const;
   static Message armed_answer_(uint8_t entry, ArmResult result, uint32_t id, ArmRefusal detail = ArmRefusal::NONE);
+  bool occupies_(const ClientId &client) const;
   size_t holding_(const ClientId &client) const;
   void forget_(uint64_t now_us);
   void next_(uint64_t now_us);

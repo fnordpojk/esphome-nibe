@@ -687,6 +687,41 @@ TEST(failsafe_an_arm_past_the_clients_held_for_is_refused) {
   CHECK(is_answer(second.send(arm(0), 12 * S), ArmResult::REFUSED, ArmRefusal::NO_ROOM));
 }
 
+TEST(failsafe_a_client_whose_entry_is_being_triggered_keeps_its_place) {
+  // Its last entry is neither armed nor reported while it is triggered, but is kept as armed:
+  // another client taking its place would make one more than there is room to keep.
+  auto store = std::make_shared<Store>();
+  Gateway g(store);
+  const tgw::Peer W{0x140200C0, 1}, L{0x140200C0, 2};
+  const std::vector<uint8_t> offline(16, 0xD0), other(16, 0xE1);
+  Client(g, W, 0, {asking()}, other);  // granted while there's room
+  Client leaving(g, L, 0, {asking(300)}, offline);
+  for (uint8_t n = 0; size_t(n) + 1 < tgw::Failsafe::MAX_CLIENTS; n++) {
+    const tgw::Peer P{0x0A0200C0, uint16_t(41000 + n)};
+    Client held(g, P, 0, {asking()}, std::vector<uint8_t>(16, n));
+    held.send(arm(0), 1 * S);
+    CHECK(is_answer(written(g, P, 1 * S), ArmResult::ARMED));
+    held.send(simple(MessageType::BYE), 1 * S + 1);
+  }
+  leaving.send(arm(0), 1 * S);
+  CHECK(is_answer(written(g, L, 1 * S), ArmResult::ARMED));
+  g.control->tick(302 * S);                          // its read is out
+  CHECK(armed_numbers(g, offline).empty());          // being triggered, not armed
+  Client waiting(g, W, 303 * S, {asking()}, other);  // known, so granted again
+  CHECK(!failsafe_option(waiting.welcome).empty());
+  CHECK(is_answer(waiting.send(arm(0), 303 * S + 1), ArmResult::REFUSED, ArmRefusal::NO_ROOM));
+  Client late(g, C, 303 * S, {asking()}, std::vector<uint8_t>(16, 0xEE));
+  CHECK(failsafe_option(late.welcome).empty());
+  g.control->shutdown(304 * S);
+  CHECK(store->saved && store->saved->client_count == tgw::Failsafe::MAX_CLIENTS);
+  bool kept = false;
+  for (size_t i = 0; store->saved && i < store->saved->client_count; i++) {
+    const auto &c = store->saved->clients[i];
+    kept = kept || (std::memcmp(c.id, offline.data(), 16) == 0 && c.armed_count == 1);
+  }
+  CHECK(kept);
+}
+
 TEST(failsafe_an_arm_is_confirmed_once_it_is_kept) {
   auto store = std::make_shared<Store>();
   Gateway g(store);
