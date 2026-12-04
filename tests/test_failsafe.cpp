@@ -52,7 +52,6 @@ std::vector<uint8_t> nonce() {
 // What the gateway keeps through a reboot: shared by the gateways a test restarts.
 struct Store {
   std::optional<tgw::FailsafeSaved> saved;
-  std::optional<tgw::FailsafeSavedV1> saved_v1;  // what a gateway of revision 4 kept
 };
 
 // A gateway: its queues, engine and control port, started at 0.
@@ -81,12 +80,6 @@ struct Gateway {
         if (!store->saved)
           return false;
         saved = *store->saved;
-        return true;
-      };
-      s.failsafe.load_v1 = [store](tgw::FailsafeSavedV1 &saved) {
-        if (!store->saved_v1)
-          return false;
-        saved = *store->saved_v1;
         return true;
       };
       s.failsafe.save = [store](const tgw::FailsafeSaved &saved) { store->saved = saved; };
@@ -466,7 +459,7 @@ TEST(failsafe_kept_through_a_restart_of_the_gateway) {
     CHECK(client.send(arm(), 1 * S).empty());  // not confirmed until it is kept
     // Handed over at once: the gateway may reboot right after, the client gone.
     CHECK(store->saved && store->saved->client_count == 1 && store->saved->clients[0].armed_count == 1 &&
-          store->saved->clients[0].armed[0].reg == OFFSET && store->saved->clients[0].owned == 1);
+          store->saved->clients[0].armed[0].reg == OFFSET);
     CHECK(is_answer(written(g, A, 1 * S + 10), ArmResult::ARMED));
   }
   {
@@ -615,49 +608,35 @@ TEST(failsafe_a_report_goes_to_its_own_client_only) {
   CHECK(rig_again.after_welcome.empty());
 }
 
-namespace {
-
-std::shared_ptr<Store> saved_by_revision_4() {
+TEST(failsafe_entries_kept_through_a_restart_are_only_their_own_clients) {
+  // Saved for a client that hasn't come back, its id all zero bytes: the first client to come
+  // doesn't take them over, and they trigger after their own silence.
   auto store = std::make_shared<Store>();
-  tgw::FailsafeSavedV1 v1{};
-  v1.magic = tgw::FailsafeSavedV1::MAGIC;
-  v1.silence_s = 300;
-  v1.armed_count = 1;
-  auto &a = v1.armed[0];
+  tgw::FailsafeSaved saved{};
+  saved.magic = tgw::FailsafeSaved::MAGIC;
+  saved.client_count = 1;
+  auto &c = saved.clients[0];
+  c.silence_s = 300;
+  c.armed_count = 1;
+  auto &a = c.armed[0];
   a.number = 3;
   a.width = 2;
   a.reg = OFFSET;
   a.expected = SET;
   auto frame = write_request(OFFSET, FOUND);
   std::memcpy(a.frame, frame.data(), frame.size());
-  store->saved_v1 = v1;
-  return store;
-}
-
-}  // namespace
-
-TEST(failsafe_what_revision_4_kept_is_the_first_granted_clients) {
-  auto store = saved_by_revision_4();
+  store->saved = saved;
   Gateway g(store);
   Client first(g, A, 0, {asking(300)});
-  CHECK(test::hex(failsafe_option(first.welcome)) == test::hex({0x2C, 0x01, 16, 1, 0}));
+  CHECK(test::hex(failsafe_option(first.welcome)) == test::hex({0x2C, 0x01, 16, 0, 0}));  // nothing held for it
   CHECK(is_answer(first.send(simple(MessageType::DISARM, 3, 33), 1 * S), ArmResult::DISARMED));
   Pump pump{g, {{OFFSET, SET}}};
-  pump.run(2 * S, 2000 * S, 60 * S);
-  CHECK(pump.writes.empty());
-}
-
-TEST(failsafe_what_revision_4_kept_triggers_if_nobody_comes) {
-  auto store = saved_by_revision_4();
-  Gateway g(store);
-  Pump pump{g, {{OFFSET, SET}}};
-  pump.run(0, 310 * S);
+  pump.run(2 * S, 310 * S);
   CHECK((pump.writes == Writes{{OFFSET, FOUND}}));
-  CHECK(store->saved && store->saved->client_count == 1 && store->saved->clients[0].owned == 0);
-  Client first(g, A, 400 * S, {asking(300)});
-  CHECK(first.after_welcome.size() == 1);
-  if (first.after_welcome.size() == 1)
-    CHECK(is_triggered(first.after_welcome[0], 3, TriggeredOutcome::PUT_BACK));
+  Client back(g, B, 400 * S, {asking(300)}, std::vector<uint8_t>(16, 0));
+  CHECK(back.after_welcome.size() == 1);
+  if (back.after_welcome.size() == 1)
+    CHECK(is_triggered(back.after_welcome[0], 3, TriggeredOutcome::PUT_BACK));
 }
 
 TEST(failsafe_no_failsafe_for_a_client_past_those_held_for) {

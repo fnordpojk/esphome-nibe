@@ -83,22 +83,7 @@ std::optional<std::pair<uint16_t, uint8_t>> Failsafe::grant(const ClientId &clie
   uint16_t seconds = clamp_silence(asked_s);
   auto known = clients_.find(client);
   if (known == clients_.end()) {
-    auto unowned = clients_.find(ClientId());
-    if (unowned != clients_.end()) {
-      log_("fail-safe timeout: the entries kept before clients were known are this one's");
-      Client adopted = std::move(unowned->second);
-      clients_.erase(unowned);
-      known = clients_.emplace(client, std::move(adopted)).first;
-      if (firing_.erase(ClientId()) != 0)
-        firing_.insert(client);
-      for (auto &[c, entry] : queue_) {
-        if (c.empty())
-          c = client;
-      }
-      if (current_ && current_->first.empty())
-        current_->first = client;
-      dirty_ = true;
-    } else if (holding_(client) >= MAX_CLIENTS) {
+    if (holding_(client) >= MAX_CLIENTS) {
       log_("fail-safe timeout: entries are held for " + std::to_string(MAX_CLIENTS) + " other clients");
       return std::nullopt;
     } else {
@@ -465,7 +450,6 @@ void Failsafe::save(uint64_t now_us) {
     if (saved.client_count == FailsafeSaved::CLIENTS)
       break;
     auto &c = saved.clients[saved.client_count++];
-    c.owned = client.empty() ? 0 : 1;
     std::memcpy(c.id, client.data(), std::min(client.size(), FailsafeSaved::ID_LEN));
     c.silence_s = known.silence_us / 1000000;
     for (const auto &[number, entry] : armed) {
@@ -491,63 +475,36 @@ void Failsafe::save(uint64_t now_us) {
   hooks_.save(saved);
 }
 
-namespace {
-
-template<typename T> void load_client(Failsafe::Client &known, const T &c) {
-  for (size_t i = 0; i < c.armed_count; i++) {
-    const auto &a = c.armed[i];
-    known.armed[a.number] = FailsafeEntry{a.number, a.width, a.reg, a.expected,
-                                         std::vector<uint8_t>(a.frame, a.frame + FailsafeSaved::FRAME_LEN)};
-  }
-  for (size_t i = 0; i < c.triggered_count; i++) {
-    const auto &f = c.triggered[i];
-    known.triggered[f.entry] =
-        FailsafeOutcome{f.entry, static_cast<TriggeredOutcome>(f.outcome), f.reg, f.read, 0, known.heard_us};
-  }
-}
-
-}  // namespace
-
 void Failsafe::load_(uint64_t now_us) {
   FailsafeSaved saved{};
-  if (hooks_.load && hooks_.load(saved)) {
-    if (saved.magic != FailsafeSaved::MAGIC || saved.client_count > FailsafeSaved::CLIENTS) {
+  if (!hooks_.load || !hooks_.load(saved))
+    return;
+  if (saved.magic != FailsafeSaved::MAGIC || saved.client_count > FailsafeSaved::CLIENTS) {
+    log_("fail-safe timeout: what was saved couldn't be read");
+    return;
+  }
+  for (size_t i = 0; i < saved.client_count; i++) {
+    const auto &c = saved.clients[i];
+    if (c.armed_count > FailsafeSaved::ENTRIES || c.triggered_count > FailsafeSaved::ENTRIES) {
       log_("fail-safe timeout: what was saved couldn't be read");
-      return;
-    }
-    for (size_t i = 0; i < saved.client_count; i++) {
-      const auto &c = saved.clients[i];
-      if (c.armed_count > FailsafeSaved::ENTRIES || c.triggered_count > FailsafeSaved::ENTRIES) {
-        log_("fail-safe timeout: what was saved couldn't be read");
-        clients_.clear();
-        return;
-      }
-      Client known;
-      known.silence_us = uint64_t(clamp_silence(c.silence_s)) * 1000000;
-      known.heard_us = now_us;
-      load_client(known, c);
-      ClientId client = c.owned ? ClientId(reinterpret_cast<const char *>(c.id), FailsafeSaved::ID_LEN) : ClientId();
-      if (known.holds())
-        clients_[client] = std::move(known);
-    }
-  } else {
-    // Revision 4 kept one set of entries: they go to the first client granted the fail-safe timeout.
-    FailsafeSavedV1 v1{};
-    if (!hooks_.load_v1 || !hooks_.load_v1(v1))
-      return;
-    if (v1.magic != FailsafeSavedV1::MAGIC || v1.armed_count > FailsafeSavedV1::ENTRIES ||
-        v1.triggered_count > FailsafeSavedV1::ENTRIES) {
-      log_("fail-safe timeout: what was saved couldn't be read");
+      clients_.clear();
       return;
     }
     Client known;
-    known.silence_us = uint64_t(clamp_silence(v1.silence_s)) * 1000000;
+    known.silence_us = uint64_t(clamp_silence(c.silence_s)) * 1000000;
     known.heard_us = now_us;
-    load_client(known, v1);
-    if (known.holds()) {
-      clients_[ClientId()] = std::move(known);
-      dirty_ = true;
+    for (size_t j = 0; j < c.armed_count; j++) {
+      const auto &a = c.armed[j];
+      known.armed[a.number] = FailsafeEntry{a.number, a.width, a.reg, a.expected,
+                                           std::vector<uint8_t>(a.frame, a.frame + FailsafeSaved::FRAME_LEN)};
     }
+    for (size_t j = 0; j < c.triggered_count; j++) {
+      const auto &f = c.triggered[j];
+      known.triggered[f.entry] =
+          FailsafeOutcome{f.entry, static_cast<TriggeredOutcome>(f.outcome), f.reg, f.read, 0, known.heard_us};
+    }
+    if (known.holds())
+      clients_[ClientId(reinterpret_cast<const char *>(c.id), FailsafeSaved::ID_LEN)] = std::move(known);
   }
   size_t armed = 0;
   for (const auto &[client, known] : clients_)

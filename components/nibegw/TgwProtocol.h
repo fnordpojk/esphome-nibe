@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-// The Thermaestro gateway protocol (thermaestro-gw), registry revision 4: the datagram codec.
+// The Thermaestro gateway protocol (thermaestro-gw), registry revision 5: the datagram codec.
 //
 // One message per UDP datagram: a 20-byte header, a fixed core per message type, then
 // options as tag/length/value. An authenticated message ends with a sequence number and a

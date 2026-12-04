@@ -364,10 +364,7 @@ void NibeGwComponent::setup_thermaestro_() {
     // were first saved under: another name would be another slot, and what is armed would be lost.
     t.failsafe_saved =global_preferences->make_preference<tgw::FailsafeSaved>(
         fnv1_hash("nibegw_thermaestro_deadman_clients"), true);
-    t.failsafe_saved_v1 =
-        global_preferences->make_preference<tgw::FailsafeSavedV1>(fnv1_hash("nibegw_thermaestro_deadman"), true);
     s.failsafe.load = [&t](tgw::FailsafeSaved &saved) { return t.failsafe_saved.load(&saved); };
-    s.failsafe.load_v1 = [&t](tgw::FailsafeSavedV1 &saved) { return t.failsafe_saved_v1.load(&saved); };
     s.failsafe.save = [&t](const tgw::FailsafeSaved &saved) {
       t.failsafe_saved.save(&saved);
       t.failsafe_unsynced = true;

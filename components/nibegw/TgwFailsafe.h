@@ -34,7 +34,7 @@ namespace esphome {
 namespace nibegw {
 namespace tgw {
 
-using ClientId = std::string;  // CLIENT_ID's 16 bytes; empty: entries saved before clients were known
+using ClientId = std::string;  // CLIENT_ID's 16 bytes
 
 struct FailsafeEntry {
   uint8_t number{0};
@@ -61,11 +61,13 @@ struct FailsafeOutcome {
   uint64_t stored_us{0};   // when it was kept, on this boot's clock
 };
 
-// What a gateway of registry revision 4 kept: one set of entries, no clients.
-struct FailsafeSavedV1 {
-  static constexpr uint32_t MAGIC = 0x31444754;  // "TGD1"
+// What is kept through a reboot, in one fixed layout so it can be saved as one blob.
+struct FailsafeSaved {
+  static constexpr uint32_t MAGIC = 0x32444754;  // "TGD2"
+  static constexpr size_t CLIENTS = 4;
   static constexpr size_t ENTRIES = 16;
   static constexpr size_t FRAME_LEN = 10;  // C0 6B 06, the register and value, the checksum
+  static constexpr size_t ID_LEN = 16;
 
   struct Armed {
     uint8_t number;
@@ -80,32 +82,12 @@ struct FailsafeSavedV1 {
     uint16_t reg;
     uint32_t read;
   };
-
-  uint32_t magic;
-  uint16_t silence_s;
-  uint8_t armed_count;
-  uint8_t triggered_count;
-  Armed armed[ENTRIES];
-  Triggered triggered[ENTRIES];
-};
-
-// What is kept through a reboot, in one fixed layout so it can be saved as one blob.
-struct FailsafeSaved {
-  static constexpr uint32_t MAGIC = 0x32444754;  // "TGD2"
-  static constexpr size_t CLIENTS = 4;
-  static constexpr size_t ENTRIES = 16;
-  static constexpr size_t FRAME_LEN = FailsafeSavedV1::FRAME_LEN;
-  static constexpr size_t ID_LEN = 16;
-
-  using Armed = FailsafeSavedV1::Armed;
-  using Triggered = FailsafeSavedV1::Triggered;
   struct Client {
     uint8_t id[ID_LEN];
     uint16_t silence_s;
     uint8_t armed_count;
     uint8_t triggered_count;
-    uint8_t owned;  // 0: entries saved before clients were known
-    uint8_t reserved[3];
+    uint8_t reserved[4];
     Armed armed[ENTRIES];
     Triggered triggered[ENTRIES];
   };
@@ -117,8 +99,7 @@ struct FailsafeSaved {
 };
 
 struct FailsafeHooks {
-  std::function<bool(FailsafeSaved &)> load;      // what was saved; false if nothing was
-  std::function<bool(FailsafeSavedV1 &)> load_v1;  // what revision 4 saved; false if nothing was
+  std::function<bool(FailsafeSaved &)> load;  // what was saved; false if nothing was
   // Hands over what is to be kept. Where it is set, the platform calls `Control::saved`
   // once it is written, and an ARM is confirmed only then.
   std::function<void(const FailsafeSaved &)> save;
