@@ -109,7 +109,7 @@ enum class ArmRefusal : uint16_t {
   NOT_STORED,  // the entry couldn't be saved, so it isn't armed
 };
 
-enum class TriggeredOutcome : uint8_t { PUT_BACK = 1, REFUSED, SKIPPED, NO_ANSWER };
+enum class TriggeredOutcome : uint8_t { RESTORED = 1, REFUSED, SKIPPED, NO_ANSWER };
 
 namespace subscription {
 static constexpr uint32_t FRAMES_ALL = 1 << 0;

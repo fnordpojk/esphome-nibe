@@ -11,8 +11,8 @@ namespace {
 
 const char *outcome_name(TriggeredOutcome outcome) {
   switch (outcome) {
-    case TriggeredOutcome::PUT_BACK:
-      return "PUT_BACK";
+    case TriggeredOutcome::RESTORED:
+      return "RESTORED";
     case TriggeredOutcome::REFUSED:
       return "REFUSED";
     case TriggeredOutcome::SKIPPED:
@@ -34,7 +34,7 @@ uint32_t le(const uint8_t *data, size_t len) {
   return value;
 }
 
-// The value the entry's write puts back, at its width: the write's four value bytes.
+// The value the entry's write restores, at its width: the write's four value bytes.
 uint32_t restores(const FailsafeEntry &entry) {
   return le(entry.frame.data() + 5, 4) & mask(entry.width);
 }
@@ -65,8 +65,8 @@ Message report(const FailsafeOutcome &o, uint64_t now_us) {
   return m;
 }
 
-uint16_t clamp_silence(uint32_t seconds) {
-  return std::min<uint32_t>(std::max<uint32_t>(seconds, Failsafe::SILENCE_MIN_S), Failsafe::SILENCE_MAX_S);
+uint16_t clamp_failsafe(uint32_t seconds) {
+  return std::min<uint32_t>(std::max<uint32_t>(seconds, Failsafe::FAILSAFE_MIN_S), Failsafe::FAILSAFE_MAX_S);
 }
 
 }  // namespace
@@ -79,8 +79,8 @@ Failsafe::Failsafe(Engine &engine, uint64_t now_us, FailsafeHooks hooks)
 // --- the client ---------------------------------------------------------------------------
 
 std::optional<std::pair<uint16_t, uint8_t>> Failsafe::grant(const ClientId &client, uint32_t asked_s,
-                                                           uint32_t asked_entries, uint64_t now_us) {
-  uint16_t seconds = clamp_silence(asked_s);
+                                                            uint32_t asked_entries, uint64_t now_us) {
+  uint16_t seconds = clamp_failsafe(asked_s);
   auto known = clients_.find(client);
   if (known == clients_.end()) {
     if (holding_(client) >= MAX_CLIENTS) {
@@ -88,13 +88,13 @@ std::optional<std::pair<uint16_t, uint8_t>> Failsafe::grant(const ClientId &clie
       return std::nullopt;
     } else {
       Client fresh;
-      fresh.silence_us = uint64_t(seconds) * 1000000;
+      fresh.failsafe_us = uint64_t(seconds) * 1000000;
       fresh.heard_us = now_us;
       known = clients_.emplace(client, std::move(fresh)).first;
     }
   }
-  if (uint64_t(seconds) * 1000000 != known->second.silence_us) {
-    known->second.silence_us = uint64_t(seconds) * 1000000;
+  if (uint64_t(seconds) * 1000000 != known->second.failsafe_us) {
+    known->second.failsafe_us = uint64_t(seconds) * 1000000;
     dirty_ = true;
   }
   return std::make_pair(seconds, uint8_t(std::min<uint32_t>(asked_entries, ENTRIES)));
@@ -126,8 +126,8 @@ void Failsafe::heard(const ClientId &client, uint64_t now_us) {
   }
 }
 
-std::optional<Message> Failsafe::arm(const ClientId &client, const Message &msg, uint8_t entries, uint16_t silence_s,
-                                    uint64_t asker, uint64_t now_us) {
+std::optional<Message> Failsafe::arm(const ClientId &client, const Message &msg, uint8_t entries, uint16_t failsafe_s,
+                                     uint64_t asker, uint64_t now_us) {
   ArmRefusal refusal = refusal_(msg, entries);
   if (refusal == ArmRefusal::NONE)
     refusal = triggered_refusal_(client, msg.entry);
@@ -138,7 +138,7 @@ std::optional<Message> Failsafe::arm(const ClientId &client, const Message &msg,
     return armed_answer_(msg.entry, ArmResult::REFUSED, msg.id, refusal);
   if (known == clients_.end()) {  // it held nothing, and was forgotten while its session lasted
     Client fresh;
-    fresh.silence_us = uint64_t(clamp_silence(silence_s)) * 1000000;
+    fresh.failsafe_us = uint64_t(clamp_failsafe(failsafe_s)) * 1000000;
     fresh.heard_us = now_us;
     known = clients_.emplace(client, std::move(fresh)).first;
   }
@@ -284,9 +284,9 @@ Message Failsafe::armed_answer_(uint8_t entry, ArmResult result, uint32_t id, Ar
 
 void Failsafe::tick(uint64_t now_us) {
   for (auto &[client, known] : clients_) {
-    if (firing_.count(client) == 0 && !known.armed.empty() && since_us(now_us, known.heard_us) >= known.silence_us) {
-      log_("fail-safe timeout: a client offline for " + std::to_string(known.silence_us / 1000000) + " s, putting " +
-           std::to_string(known.armed.size()) + " back");
+    if (firing_.count(client) == 0 && !known.armed.empty() && since_us(now_us, known.heard_us) >= known.failsafe_us) {
+      log_("fail-safe timeout: a client offline for " + std::to_string(known.failsafe_us / 1000000) + " s, restoring " +
+           std::to_string(known.armed.size()));
       firing_.insert(client);
       for (const auto &[number, entry] : known.armed)
         queue_.emplace_back(client, entry);
@@ -320,7 +320,7 @@ void Failsafe::forget_(uint64_t now_us) {
       busy = busy || queued.first == client;
     for (const auto &waiting : awaiting_)
       busy = busy || waiting.client == client;
-    if (!known.holds() && !busy && since_us(now_us, known.heard_us) >= known.silence_us)
+    if (!known.holds() && !busy && since_us(now_us, known.heard_us) >= known.failsafe_us)
       it = clients_.erase(it);
     else
       ++it;
@@ -357,8 +357,8 @@ void Failsafe::on_message(const Message &message, uint64_t now_us) {
     if (!value || le(payload.data(), 2) != entry.reg) {
       done_(no_answer, now_us);
     } else if (*value == restores(entry)) {
-      // Already back: a triggering before a restart wrote it, or someone put it back.
-      done_({entry.number, TriggeredOutcome::PUT_BACK, entry.reg, *value, 0, 0}, now_us);
+      // Already back: a triggering before a restart wrote it, or someone restored it.
+      done_({entry.number, TriggeredOutcome::RESTORED, entry.reg, *value, 0, 0}, now_us);
     } else if (*value != (entry.expected & mask(entry.width))) {
       // Someone changed it while the client was offline: theirs stands.
       done_({entry.number, TriggeredOutcome::SKIPPED, entry.reg, *value, 0, 0}, now_us);
@@ -367,8 +367,9 @@ void Failsafe::on_message(const Message &message, uint64_t now_us) {
     }
   } else {
     bool taken = !payload.empty() && payload[0] == 1;
-    done_({entry.number, taken ? TriggeredOutcome::PUT_BACK : TriggeredOutcome::REFUSED, entry.reg, entry.expected, 0, 0},
-          now_us);
+    done_(
+        {entry.number, taken ? TriggeredOutcome::RESTORED : TriggeredOutcome::REFUSED, entry.reg, entry.expected, 0, 0},
+        now_us);
   }
 }
 
@@ -439,7 +440,7 @@ void Failsafe::save(uint64_t now_us) {
   FailsafeSaved saved{};
   saved.magic = FailsafeSaved::MAGIC;
   for (const auto &[client, known] : clients_) {
-    // The entry being triggered is still to be put back until its outcome is kept: a restart
+    // The entry being triggered is still to be restored until its outcome is kept: a restart
     // triggers it again, and its read then shows whether this triggering already did.
     std::map<uint8_t, FailsafeEntry> armed = known.armed;
     bool triggering = current_ && current_->first == client;
@@ -451,7 +452,7 @@ void Failsafe::save(uint64_t now_us) {
       break;
     auto &c = saved.clients[saved.client_count++];
     std::memcpy(c.id, client.data(), std::min(client.size(), FailsafeSaved::ID_LEN));
-    c.silence_s = known.silence_us / 1000000;
+    c.failsafe_s = known.failsafe_us / 1000000;
     for (const auto &[number, entry] : armed) {
       if (c.armed_count == FailsafeSaved::ENTRIES || entry.frame.size() != FailsafeSaved::FRAME_LEN)
         continue;
@@ -491,12 +492,12 @@ void Failsafe::load_(uint64_t now_us) {
       return;
     }
     Client known;
-    known.silence_us = uint64_t(clamp_silence(c.silence_s)) * 1000000;
+    known.failsafe_us = uint64_t(clamp_failsafe(c.failsafe_s)) * 1000000;
     known.heard_us = now_us;
     for (size_t j = 0; j < c.armed_count; j++) {
       const auto &a = c.armed[j];
       known.armed[a.number] = FailsafeEntry{a.number, a.width, a.reg, a.expected,
-                                           std::vector<uint8_t>(a.frame, a.frame + FailsafeSaved::FRAME_LEN)};
+                                            std::vector<uint8_t>(a.frame, a.frame + FailsafeSaved::FRAME_LEN)};
     }
     for (size_t j = 0; j < c.triggered_count; j++) {
       const auto &f = c.triggered[j];

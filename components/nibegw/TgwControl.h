@@ -23,7 +23,7 @@
 // session only ever hears `auth_required` or `auth_failed`, and every message of an
 // authenticated session is signed with its session key, in both directions. Only then is
 // the fail-safe timeout granted (TgwFailsafe.h), and only to a session that says which client it is:
-// it may arm entries of that client's, and the silence watched for is that client's.
+// it may arm entries of that client's, and the fail-safe timeout watched for is that client's.
 
 namespace esphome {
 namespace nibegw {
@@ -136,8 +136,8 @@ class Control {
     uint32_t loop_gap_max_ms{0};
     uint32_t reply_prep_max_us{0};
     uint8_t failsafe_entries{0};  // the fail-safe timeout's entries granted to it; 0 if it wasn't
-    uint16_t failsafe_s{0};       // the silence granted to it
-    ClientId client;             // the client it said it is (CLIENT_ID), whose entries it may arm
+    uint16_t failsafe_s{0};       // the fail-safe timeout granted to it
+    ClientId client;              // the client it said it is (CLIENT_ID), whose entries it may arm
   };
 
   static uint64_t asker_(const Peer &peer) {

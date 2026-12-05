@@ -14,12 +14,12 @@
 #include "TgwEngine.h"
 #include "TgwProtocol.h"
 
-// The fail-safe timeout: put back what a offline client changed (gateway-protocol.md §15).
+// The fail-safe timeout: restore what an offline client changed (gateway-protocol.md §15).
 //
 // An authenticated client arms entries: a register, the value it wrote, and the write that
 // puts the register's earlier value back. Each client is known by the id it gives in HELLO,
-// the same across its sessions, and has its own entries, its own silence and its own
-// reports. Once no session of a client has said anything for its silence, each of its armed
+// the same across its sessions, and has its own entries, its own fail-safe timeout and its own
+// reports. Once no session of a client has said anything for its fail-safe timeout, each of its armed
 // entries is triggered in turn: the gateway reads the register, and only where it still holds
 // what the client wrote does it send the write. Someone who changed it meanwhile is never
 // written over. Each entry triggers once; what came of it is kept until that client
@@ -58,7 +58,7 @@ struct FailsafeOutcome {
   uint16_t reg{0};
   uint32_t read{0};
   uint64_t triggered_us{0};  // 0 when it triggered before the gateway restarted
-  uint64_t stored_us{0};   // when it was kept, on this boot's clock
+  uint64_t stored_us{0};     // when it was kept, on this boot's clock
 };
 
 // What is kept through a reboot, in one fixed layout so it can be saved as one blob.
@@ -84,7 +84,7 @@ struct FailsafeSaved {
   };
   struct Client {
     uint8_t id[ID_LEN];
-    uint16_t silence_s;
+    uint16_t failsafe_s;
     uint8_t armed_count;
     uint8_t triggered_count;
     uint8_t reserved[4];
@@ -110,14 +110,14 @@ class Failsafe {
  public:
   static constexpr uint8_t ENTRIES = 16;
   static constexpr size_t MAX_CLIENTS = FailsafeSaved::CLIENTS;  // holding entries or reports at once
-  static constexpr uint16_t SILENCE_MIN_S = 300, SILENCE_DEFAULT_S = 900, SILENCE_MAX_S = 7200;
+  static constexpr uint16_t FAILSAFE_MIN_S = 300, FAILSAFE_DEFAULT_S = 900, FAILSAFE_MAX_S = 7200;
   static constexpr uint64_t SAVE_EVERY_US = 600000000;  // a disarm or an acknowledgment, at most this often
   static constexpr uint64_t REPORT_KEPT_US = 30ull * 24 * 3600 * 1000000;  // unacknowledged, then dropped
   static constexpr uint16_t REQUEST_TTL_MS = 60000;
   static constexpr uint32_t FIRST_ID = 0x80000000;  // its own request ids, apart from any client's
 
   struct Client {
-    uint64_t silence_us{uint64_t(SILENCE_DEFAULT_S) * 1000000};
+    uint64_t failsafe_us{uint64_t(FAILSAFE_DEFAULT_S) * 1000000};
     uint64_t heard_us{0};
     std::map<uint8_t, FailsafeEntry> armed;
     std::map<uint8_t, FailsafeOutcome> triggered;
@@ -132,25 +132,25 @@ class Failsafe {
     uint64_t asker;
     ClientId client;
     Message answer;
-    std::optional<FailsafeEntry> before;  // what the entry held, put back if it can't be kept
+    std::optional<FailsafeEntry> before;  // what the entry held, restored if it can't be kept
   };
 
   Failsafe(Engine &engine, uint64_t now_us, FailsafeHooks hooks = {});
 
   // --- the client ---
 
-  // The silence and the entries granted to a session of `client`; nullopt when the gateway
+  // The fail-safe timeout and the entries granted to a session of `client`; nullopt when the gateway
   // already holds entries for as many other clients as it can.
   std::optional<std::pair<uint16_t, uint8_t>> grant(const ClientId &client, uint32_t asked_s, uint32_t asked_entries,
                                                     uint64_t now_us);
   // What is held for `client`: entries armed, and reports not acknowledged.
   std::pair<size_t, size_t> counts(const ClientId &client) const;
-  // A session of `client` spoke: its silence starts again, and a triggering of its entries under
+  // A session of `client` spoke: its fail-safe timeout starts again, and a triggering of its entries under
   // way stops after the entry being triggered.
   void heard(const ClientId &client, uint64_t now_us);
   // The answer, or nullopt where it waits for the entry to be kept (`saved`). `asker` is
   // the caller's, handed back with the answer.
-  std::optional<Message> arm(const ClientId &client, const Message &msg, uint8_t entries, uint16_t silence_s,
+  std::optional<Message> arm(const ClientId &client, const Message &msg, uint8_t entries, uint16_t failsafe_s,
                              uint64_t asker, uint64_t now_us);
   Message disarm(const ClientId &client, uint8_t entry, uint32_t id);
   Message ack_triggered(const ClientId &client, uint8_t entry, uint32_t id);

@@ -200,8 +200,8 @@ ports, which stay exactly as they are:
   its chosen time (15 minutes by default), the gateway reads each register and writes the
   client's earlier value back, but only where the register still holds what the client
   wrote. What it did is reported when the client returns. Each client, known by the id it
-  gives when it connects, has its own entries and its own silence, so another client that
-  keeps talking doesn't keep its settings from being put back. What is armed is kept in
+  gives when it connects, has its own entries and its own fail-safe timeout, so another client that
+  keeps talking doesn't keep its settings from being restored. What is armed is kept in
   flash through a reboot: an entry is written there before the client is told it is armed.
 
 ```yaml

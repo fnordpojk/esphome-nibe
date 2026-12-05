@@ -1,5 +1,5 @@
-// The fail-safe timeout: what a offline client changed is put back, and only where nobody else has
-// changed it since (gateway-protocol.md §15). Each client has its own entries, silence and
+// The fail-safe timeout: what an offline client changed is restored, and only where nobody else has
+// changed it since (gateway-protocol.md §15). Each client has its own entries, fail-safe timeout and
 // reports. Case for case as the Python gateway's tests, and an ARM confirmed only once kept.
 
 #include "test.h"
@@ -347,13 +347,13 @@ TEST(failsafe_what_arm_refuses) {
   CHECK(armed.at(0).id == 10 && armed.at(0).gw_time_us == 2);
 }
 
-TEST(failsafe_a_offline_client_has_its_change_put_back_and_hears_of_it) {
+TEST(failsafe_an_offline_client_has_its_change_restored_and_hears_of_it) {
   Gateway g;
   Client client(g, A, 0, {asking()});
   client.send(arm(), 1 * S);
   Pump pump{g, {{OFFSET, SET}}};
   pump.run(2 * S, 899 * S, 60 * S);
-  CHECK(pump.writes.empty());  // still within its silence
+  CHECK(pump.writes.empty());  // still within its fail-safe timeout
   pump.run(902 * S, 910 * S);
   CHECK((pump.writes == Writes{{OFFSET, FOUND}}));
   Client back(g, A, 1000 * S, {asking()});
@@ -361,7 +361,7 @@ TEST(failsafe_a_offline_client_has_its_change_put_back_and_hears_of_it) {
   CHECK(back.after_welcome.size() == 1);
   if (back.after_welcome.size() == 1) {
     const auto &triggered = back.after_welcome[0];
-    CHECK(is_triggered(triggered, 0, TriggeredOutcome::PUT_BACK) && triggered.reg == OFFSET);
+    CHECK(is_triggered(triggered, 0, TriggeredOutcome::RESTORED) && triggered.reg == OFFSET);
     CHECK(triggered.triggered_us > 900 * S && triggered.id == 0);
   }
   CHECK(is_answer(back.send(simple(MessageType::ACK_TRIGGERED, 0, 7), 1001 * S), ArmResult::DISARMED));
@@ -463,7 +463,7 @@ TEST(failsafe_kept_through_a_restart_of_the_gateway) {
     CHECK(is_answer(written(g, A, 1 * S + 10), ArmResult::ARMED));
   }
   {
-    Gateway restarted(store);  // the silence counts from the restart
+    Gateway restarted(store);  // the fail-safe timeout counts from the restart
     Pump pump{restarted, {{OFFSET, SET}}};
     pump.run(0, 899 * S, 60 * S);
     CHECK(pump.writes.empty());
@@ -478,7 +478,8 @@ TEST(failsafe_kept_through_a_restart_of_the_gateway) {
   Client back(again, A, 1000 * S, {asking()});
   CHECK(back.after_welcome.size() == 1);
   if (back.after_welcome.size() == 1)
-    CHECK(is_triggered(back.after_welcome[0], 0, TriggeredOutcome::PUT_BACK) && back.after_welcome[0].triggered_us == 0);
+    CHECK(is_triggered(back.after_welcome[0], 0, TriggeredOutcome::RESTORED) &&
+          back.after_welcome[0].triggered_us == 0);
 }
 
 TEST(failsafe_stopping_mid_triggering_keeps_the_entry_armed) {
@@ -502,13 +503,13 @@ TEST(failsafe_a_restart_during_a_triggering_triggers_it_again) {
     Client back(restarted, A, 1000 * S, {asking()});
     CHECK(back.after_welcome.size() == 1);
     if (back.after_welcome.size() == 1)
-      CHECK(is_triggered(back.after_welcome[0], 0, TriggeredOutcome::PUT_BACK));
+      CHECK(is_triggered(back.after_welcome[0], 0, TriggeredOutcome::RESTORED));
   }
 }
 
 TEST(failsafe_after_a_restart_a_register_already_back_or_changed_isnt_written) {
-  for (auto [value, outcome] :
-       {std::make_pair(FOUND, TriggeredOutcome::PUT_BACK), std::make_pair(uint32_t(0x0001), TriggeredOutcome::SKIPPED)}) {
+  for (auto [value, outcome] : {std::make_pair(FOUND, TriggeredOutcome::RESTORED),
+                                std::make_pair(uint32_t(0x0001), TriggeredOutcome::SKIPPED)}) {
     auto store = firing_saved(true);
     Gateway restarted(store);
     // The write before the restart went through, or someone set the register meanwhile.
@@ -535,7 +536,8 @@ TEST(failsafe_a_4_byte_entry_compares_both_words) {
   Client back(g, A, 400 * S, {asking(300)});
   CHECK(back.after_welcome.size() == 1);
   if (back.after_welcome.size() == 1)
-    CHECK(is_triggered(back.after_welcome[0], 0, TriggeredOutcome::SKIPPED) && back.after_welcome[0].read == 0x00050002);
+    CHECK(is_triggered(back.after_welcome[0], 0, TriggeredOutcome::SKIPPED) &&
+          back.after_welcome[0].read == 0x00050002);
 }
 
 // --- each client its own ------------------------------------------------------------------
@@ -553,7 +555,7 @@ TEST(failsafe_two_clients_entries_of_one_number_are_each_their_own) {
   Client rig(g, B, 0, {asking()}, RIG);
   thermaestro.send(arm(0), 1 * S);
   rig.send(arm(0, 47376, 0xFF6A, 0x0096), 2 * S);
-  rig.send(simple(MessageType::DISARM, 0, 30), 3 * S);  // the rig puts its own back
+  rig.send(simple(MessageType::DISARM, 0, 30), 3 * S);  // the test tool restores its own
   Pump pump{g, {{OFFSET, SET}, {47376, 0xFF6A}}};
   pump.run(904 * S, 910 * S);
   CHECK((pump.writes == Writes{{OFFSET, FOUND}}));  // Thermaestro's entry 0: not replaced, not dropped
@@ -569,7 +571,8 @@ TEST(failsafe_another_client_talking_doesnt_keep_a_offline_ones_entries_from_fir
     rig.send(simple(MessageType::KEEPALIVE), t * S);
     pump.run(t * S, t * S + 10 * S);
   }
-  CHECK((pump.writes == Writes{{OFFSET, FOUND}}));  // Thermaestro's, after its own silence; not the rig's
+  CHECK(
+      (pump.writes == Writes{{OFFSET, FOUND}}));  // Thermaestro's, after its own fail-safe timeout; not the test tool's
 }
 
 TEST(failsafe_a_client_back_from_another_address_is_the_same_client) {
@@ -580,7 +583,7 @@ TEST(failsafe_a_client_back_from_another_address_is_the_same_client) {
   Client back(g, C, 600 * S, {asking()});
   CHECK(test::hex(failsafe_option(back.welcome)) == test::hex({0x84, 0x03, 16, 1, 0}));  // its entry, held for it
   pump.run(901 * S, 1400 * S, 60 * S);
-  CHECK(pump.writes.empty());  // its silence started again at 600 s
+  CHECK(pump.writes.empty());                // its fail-safe timeout started again at 600 s
   Client again(g, C, 1401 * S, {asking()});  // its lease ended meanwhile
   CHECK(is_answer(again.send(simple(MessageType::DISARM, 0, 31), 1401 * S), ArmResult::DISARMED));
   pump.run(1402 * S, 4000 * S, 60 * S);
@@ -603,20 +606,20 @@ TEST(failsafe_a_report_goes_to_its_own_client_only) {
   Client back(g, A, 402 * S, {asking(300)});
   CHECK(back.after_welcome.size() == 1);
   if (back.after_welcome.size() == 1)
-    CHECK(is_triggered(back.after_welcome[0], 0, TriggeredOutcome::PUT_BACK));
+    CHECK(is_triggered(back.after_welcome[0], 0, TriggeredOutcome::RESTORED));
   Client rig_again(g, B, 403 * S, {asking()}, RIG);
   CHECK(rig_again.after_welcome.empty());
 }
 
 TEST(failsafe_entries_kept_through_a_restart_are_only_their_own_clients) {
   // Saved for a client that hasn't come back, its id all zero bytes: the first client to come
-  // doesn't take them over, and they trigger after their own silence.
+  // doesn't take them over, and they trigger after their own fail-safe timeout.
   auto store = std::make_shared<Store>();
   tgw::FailsafeSaved saved{};
   saved.magic = tgw::FailsafeSaved::MAGIC;
   saved.client_count = 1;
   auto &c = saved.clients[0];
-  c.silence_s = 300;
+  c.failsafe_s = 300;
   c.armed_count = 1;
   auto &a = c.armed[0];
   a.number = 3;
@@ -636,7 +639,7 @@ TEST(failsafe_entries_kept_through_a_restart_are_only_their_own_clients) {
   Client back(g, B, 400 * S, {asking(300)}, std::vector<uint8_t>(16, 0));
   CHECK(back.after_welcome.size() == 1);
   if (back.after_welcome.size() == 1)
-    CHECK(is_triggered(back.after_welcome[0], 3, TriggeredOutcome::PUT_BACK));
+    CHECK(is_triggered(back.after_welcome[0], 3, TriggeredOutcome::RESTORED));
 }
 
 TEST(failsafe_no_failsafe_for_a_client_past_those_held_for) {
