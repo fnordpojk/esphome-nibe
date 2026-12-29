@@ -1397,22 +1397,27 @@ struct Restoring {
 
 // A write that passed while the pump was being asked: it answers with what it held when it was.
 TEST(power_nor_one_that_passed_while_the_pump_was_being_asked) {
-  Restoring r;
-  Client(r.g, B, 303 * S, {}, RIG).send(write_of(7, 10000), 303 * S);
-  r.takes(0x69, 304 * S);
-  r.takes(0x6B, 304 * S + 100000);
-  r.says(0x6C, {0x01}, 304 * S + 200000);
-  r.pump.registers[OFFSET] = 7;
-  r.says(0x6A, r.still_set(), 304 * S + 300000);
-  r.pump.run(305 * S, 312 * S);
-  CHECK(r.pump.writes.empty());
+  for (uint16_t reg : {OFFSET, uint16_t(OFFSET + 1)}) {  // the one beside it carries this one's worth too
+    Restoring r;
+    Client(r.g, B, 303 * S, {}, RIG).writes(reg, 7, 303 * S);
+    r.takes(0x69, 304 * S);
+    r.takes(0x6B, 304 * S + 100000);
+    r.says(0x6C, {0x01}, 304 * S + 200000);
+    r.pump.registers[OFFSET] = 7;
+    r.says(0x6A, r.still_set(), 304 * S + 300000);
+    r.pump.run(305 * S, 312 * S);
+    CHECK(r.pump.writes.empty());
+    auto reports = r.g.failsafe().reports(id(THERMAESTRO), 313 * S);  // it asked again
+    CHECK(reports.size() == 1 && is_triggered(reports[0], 0, TriggeredOutcome::SKIPPED) && reports[0].read == 7);
+  }
 }
 
 // Until it is answered, or given up on, it may still be about to change the register.
 TEST(power_nor_one_the_pump_took_before_and_does_only_after) {
-  for (bool answered : {true, false}) {
+  for (int n = 0; n < 4; n++) {
+    bool answered = n % 2 == 0;
     Restoring r(false);
-    Client(r.g, B, 300 * S, {}, RIG).send(write_of(7, 10000), 300 * S);
+    Client(r.g, B, 300 * S, {}, RIG).writes(OFFSET + n / 2, 7, 300 * S);
     r.takes(0x6B, 300 * S + 500000);
     r.g.control->tick(302 * S);
     r.takes(0x69, 303 * S);
