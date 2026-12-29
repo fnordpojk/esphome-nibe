@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <cmath>
+
 #include "esphome/core/log.h"
 
 #include "NibeGwClimate.h"
@@ -10,8 +13,9 @@ namespace nibegw {
 static const char *TAG = "nibegw";
 
 const int int16_invalid = -0x8000;
-const int int8_invalid = -0x80;
-const int uint8_invalid = 0xFF;
+
+static const float RMU_SETPOINT_MIN = 5.0;
+static const float RMU_SETPOINT_MAX = 30.5;
 
 enum RmuWriteIndex {
   RMU_WRITE_INDEX_TEMPORARY_LUX = 2,
@@ -28,6 +32,9 @@ enum RmuWriteIndex {
 
 #define RMU_WRITE_INDEX_SETPOINT_SX(index) (RMU_WRITE_INDEX_SETPOINT_S1 + (index) *2)
 
+/* The heat pump subtracts a correction (presumably for self-heating) from the RMU room temperature:
+   0.7 degrees for RMU versions above 0xF8, 1.2 degrees for 0xF8 and below. The temperature
+   sent in publish_current_temperature() includes the matching +0.7 degrees. */
 static const int RMU_DEVICE_VERSION = 0x0103;
 
 enum RmuDataOffset {
@@ -114,28 +121,15 @@ request_data_type set_s16_decimal(float value, float scale, int offset) {
 float get_u8_decimal(const uint8_t data[1], float scale, int offset) {
   int value = (int) data[0];
   value += offset;
-  if (value >= uint8_invalid) {
-    return NAN;
-  }
   return value * scale;
-}
-
-request_data_type set_u8_decimal(float value, float scale, int offset) {
-  int data;
-  if (std::isnan(value)) {
-    data = uint8_invalid;
-  } else {
-    data = (int) roundf(value / scale) - offset;
-  }
-  return {(uint8_t) data};
 }
 
 climate::ClimateTraits NibeGwClimate::traits() {
   auto traits = climate::ClimateTraits();
   traits.add_feature_flags(climate::CLIMATE_SUPPORTS_CURRENT_TEMPERATURE);
   traits.set_supported_modes({climate::CLIMATE_MODE_HEAT_COOL, climate::CLIMATE_MODE_AUTO});
-  traits.set_visual_min_temperature(5.0);
-  traits.set_visual_max_temperature(30.5);
+  traits.set_visual_min_temperature(RMU_SETPOINT_MIN);
+  traits.set_visual_max_temperature(RMU_SETPOINT_MAX);
   traits.set_visual_temperature_step(0.5);
   traits.set_visual_current_temperature_step(0.1);
   return traits;
@@ -158,6 +152,9 @@ void NibeGwClimate::publish_current_temperature(float value) {
 }
 
 void NibeGwClimate::publish_set_point(float value) {
+  if (!std::isnan(value)) {
+    value = std::clamp(value, RMU_SETPOINT_MIN, RMU_SETPOINT_MAX);
+  }
   auto data = set_s16_decimal(value, 0.1, 0);
   data_[RMU_WRITE_INDEX_SETPOINT_SX(this->index_)] = data;
   char hex[format_hex_pretty_size(2)];
@@ -240,7 +237,9 @@ void NibeGwClimate::setup() {
   this->gw_->set_request(address_, ACCESSORY_TOKEN,
                          build_request_data(ACCESSORY_TOKEN, set_u16_index(0xEE, RMU_DEVICE_VERSION)));
 
-  /* setup response to something odd we don't know, copied from nibepi */
+  /* The heat pump sends RMU_DATA_TOKEN on every tenth poll. Item 0x63 in the reply only controls
+     the room temperature correction: a value of 4 turns it off, any other value keeps it on.
+     Reply 0 so the correction stays on, matching the offset in publish_current_temperature(). */
   this->gw_->set_request(address_, RMU_DATA_TOKEN, build_request_data(RMU_WRITE_TOKEN, {0x63, 0x00}));
 
   this->data_index_ = 0;
