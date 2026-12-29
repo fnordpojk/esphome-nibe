@@ -202,7 +202,7 @@ ports, which stay exactly as they are:
   wrote. What it did is reported when the client returns. Each client, known by the id it
   gives when it connects, has its own entries and its own fail-safe timeout, so another client that
   keeps talking doesn't keep its settings from being restored. What is armed is kept in
-  flash through a reboot: an entry is written there before the client is told it is armed.
+  flash through a reboot: whatever the client is told of an entry is written there first.
 
 ```yaml
 nibegw:

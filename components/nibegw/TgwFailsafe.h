@@ -26,9 +26,13 @@
 // acknowledges it.
 //
 // It is a client of the engine like any other: its reads and writes wait in the same
-// queues, and a write waits for the one in flight. There is no I/O here: what is held is
-// handed to `save`, and an ARM is confirmed only once the platform says it is kept
-// (`saved`), so a reboot of the gateway right after keeps it.
+// queues, and a write waits for the one in flight. It is sent only within WITHIN_US of the
+// reading it rests on, and only if no other write to the register has passed through the
+// gateway since: otherwise the register is read again.
+//
+// There is no I/O here: what is held is handed to `save`, and what is said of an entry, or of
+// another timeout, is said only once the platform says it is kept (`saved`): what is confirmed
+// outlasts a loss of power.
 
 namespace esphome {
 namespace nibegw {
@@ -101,7 +105,7 @@ struct FailsafeSaved {
 struct FailsafeHooks {
   std::function<bool(FailsafeSaved &)> load;  // what was saved; false if nothing was
   // Hands over what is to be kept. Where it is set, the platform calls `Control::saved`
-  // once it is written, and an ARM is confirmed only then.
+  // once it is written, or couldn't be, and what waits for it is answered only then.
   std::function<void(const FailsafeSaved &)> save;
   std::function<void(const std::string &)> log;
 };
@@ -111,9 +115,15 @@ class Failsafe {
   static constexpr uint8_t ENTRIES = 16;
   static constexpr size_t MAX_CLIENTS = FailsafeSaved::CLIENTS;  // holding entries or reports at once
   static constexpr uint16_t FAILSAFE_MIN_S = 300, FAILSAFE_DEFAULT_S = 900, FAILSAFE_MAX_S = 7200;
-  static constexpr uint64_t SAVE_EVERY_US = 600000000;  // a disarm or an acknowledgment, at most this often
+  static constexpr uint64_t SAVE_EVERY_US = 600000000;  // what nobody waits for, at most this often
+  static constexpr uint64_t SAVE_AGAIN_US = 10000000;   // after it couldn't be
   static constexpr uint64_t REPORT_KEPT_US = 30ull * 24 * 3600 * 1000000;  // unacknowledged, then dropped
-  static constexpr uint16_t REQUEST_TTL_MS = 60000;
+  // How long an entry is tried, reading again as often as that takes.
+  static constexpr uint64_t TRIGGER_US = 60000000;
+  // From when the pump is asked what the register holds until it is sent the write that rests on
+  // its answer, at most. A change at the pump's own display in between can't be seen, so it is
+  // kept short.
+  static constexpr uint64_t WITHIN_US = 5000000;
   static constexpr uint32_t FIRST_ID = 0x80000000;  // its own request ids, apart from any client's
 
   struct Client {
@@ -127,35 +137,47 @@ class Failsafe {
     }
   };
 
-  // An ARM's answer that waits for its entry to be kept, and who asked.
+  // An answer that waits until what it says is kept, and who asked. What was there before is
+  // restored if it can't be.
   struct Awaiting {
+    enum class What : uint8_t { ARMED, ACKNOWLEDGED, GRANTED };
+    What what;
     uint64_t asker;
     ClientId client;
-    Message answer;
-    std::optional<FailsafeEntry> before;  // what the entry held, restored if it can't be kept
+    Message answer;                         // none for a grant: the caller's WELCOME says it
+    std::optional<FailsafeEntry> entry;     // with ARMED: armed before
+    std::optional<FailsafeOutcome> report;  // with ACKNOWLEDGED
+    uint64_t failsafe_us;                   // with GRANTED
+  };
+
+  struct Grant {
+    uint8_t entries;
+    bool waits;  // it is to be told only once `saved` hands it back
   };
 
   Failsafe(Engine &engine, uint64_t now_us, FailsafeHooks hooks = {});
 
   // --- the client ---
 
-  // The fail-safe timeout and the entries granted to a session of `client`; nullopt when the gateway
-  // already holds entries for as many other clients as it can.
-  std::optional<std::pair<uint16_t, uint8_t>> grant(const ClientId &client, uint32_t asked_s, uint32_t asked_entries,
-                                                    uint64_t now_us);
+  // What is granted to a session of `client`, with the timeout `failsafe_s` then says; nullopt when
+  // the gateway already holds entries for as many other clients as it can. For entries it holds,
+  // another timeout is granted only once it is kept, and else the one before.
+  std::optional<Grant> grant(const ClientId &client, uint32_t asked_s, uint32_t asked_entries, uint64_t asker,
+                             uint64_t now_us);
+  uint16_t failsafe_s(const ClientId &client) const;
   // What is held for `client`: entries armed, and reports not acknowledged.
   std::pair<size_t, size_t> counts(const ClientId &client) const;
   // A session of `client` spoke: its fail-safe timeout starts again, and a triggering of its entries under
   // way stops after the entry being triggered.
   void heard(const ClientId &client, uint64_t now_us);
-  // The answer, or nullopt where it waits for the entry to be kept (`saved`). `asker` is
+  // The answer, or nullopt where it waits until what it says is kept (`saved`). `asker` is
   // the caller's, handed back with the answer.
   std::optional<Message> arm(const ClientId &client, const Message &msg, uint8_t entries, uint16_t failsafe_s,
                              uint64_t asker, uint64_t now_us);
-  Message disarm(const ClientId &client, uint8_t entry, uint32_t id);
-  Message ack_triggered(const ClientId &client, uint8_t entry, uint32_t id);
-  // What was handed to `save` is written (or, `ok` false, couldn't be): the ARMs waiting
-  // for it are answered.
+  std::optional<Message> disarm(const ClientId &client, uint8_t entry, uint32_t id, uint64_t asker, uint64_t now_us);
+  std::optional<Message> ack_triggered(const ClientId &client, uint8_t entry, uint32_t id, uint64_t asker,
+                                       uint64_t now_us);
+  // What was handed to `save` is written (or, `ok` false, couldn't be): what waits for it.
   std::vector<Awaiting> saved(bool ok);
   // The gateway is stopping: an entry being triggered is armed again, and what is armed is
   // kept, so a restart triggers it.
@@ -187,7 +209,10 @@ class Failsafe {
   size_t holding_(const ClientId &client) const;
   void forget_(uint64_t now_us);
   void next_(uint64_t now_us);
-  void request_(uint8_t token, std::vector<uint8_t> frame, Step step, uint64_t now_us);
+  void read_(uint64_t now_us);
+  void passed_(const void *client, uint16_t reg);
+  std::optional<Message> once_kept_(Awaiting waiting, uint64_t now_us);
+  void request_(uint8_t token, std::vector<uint8_t> frame, Step step, uint64_t ttl_us, uint64_t now_us);
   void done_(const FailsafeOutcome &outcome, uint64_t now_us);
   void load_(uint64_t now_us);
   void log_(const std::string &text) const;
@@ -202,7 +227,12 @@ class Failsafe {
   std::vector<std::pair<ClientId, FailsafeOutcome>> just_triggered_;
   std::vector<Awaiting> awaiting_;
   uint32_t next_id_{FIRST_ID};
-  bool dirty_{false};
+  uint64_t until_us_{0};   // when the current entry is given up on
+  uint64_t asked_us_{0};   // when the pump was asked for its latest reading
+  bool disturbed_{false};  // another write to its register has passed through since
+  bool dirty_{false};      // what is kept may differ from what is held here
+  bool handed_{false};     // handed to `save`, and not said to be written yet
+  bool failed_{false};     // the latest save did
   uint64_t saved_us_;
 };
 

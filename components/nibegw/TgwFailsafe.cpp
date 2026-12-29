@@ -73,13 +73,14 @@ uint16_t clamp_failsafe(uint32_t seconds) {
 
 Failsafe::Failsafe(Engine &engine, uint64_t now_us, FailsafeHooks hooks)
     : engine_(engine), hooks_(std::move(hooks)), saved_us_(now_us) {
+  engine_.on_write = [this](const void *client, uint16_t reg) { passed_(client, reg); };
   load_(now_us);
 }
 
 // --- the client ---------------------------------------------------------------------------
 
-std::optional<std::pair<uint16_t, uint8_t>> Failsafe::grant(const ClientId &client, uint32_t asked_s,
-                                                            uint32_t asked_entries, uint64_t now_us) {
+std::optional<Failsafe::Grant> Failsafe::grant(const ClientId &client, uint32_t asked_s, uint32_t asked_entries,
+                                               uint64_t asker, uint64_t now_us) {
   uint16_t seconds = clamp_failsafe(asked_s);
   auto known = clients_.find(client);
   if (known == clients_.end()) {
@@ -93,11 +94,21 @@ std::optional<std::pair<uint16_t, uint8_t>> Failsafe::grant(const ClientId &clie
       known = clients_.emplace(client, std::move(fresh)).first;
     }
   }
-  if (uint64_t(seconds) * 1000000 != known->second.failsafe_us) {
-    known->second.failsafe_us = uint64_t(seconds) * 1000000;
-    dirty_ = true;
-  }
-  return std::make_pair(seconds, uint8_t(std::min<uint32_t>(asked_entries, ENTRIES)));
+  uint64_t before = known->second.failsafe_us;
+  known->second.failsafe_us = uint64_t(seconds) * 1000000;
+  // Also one that was changed for a session before, and isn't kept yet.
+  bool changed = before != known->second.failsafe_us;
+  for (const auto &waiting : awaiting_)
+    changed = changed || (waiting.what == Awaiting::What::GRANTED && waiting.client == client);
+  bool waits = false;
+  if (changed && occupies_(client))
+    waits = !once_kept_({Awaiting::What::GRANTED, asker, client, {}, {}, {}, before}, now_us);
+  return Grant{uint8_t(std::min<uint32_t>(asked_entries, ENTRIES)), waits};
+}
+
+uint16_t Failsafe::failsafe_s(const ClientId &client) const {
+  auto known = clients_.find(client);
+  return known == clients_.end() ? 0 : known->second.failsafe_us / 1000000;
 }
 
 std::pair<size_t, size_t> Failsafe::counts(const ClientId &client) const {
@@ -149,45 +160,65 @@ std::optional<Message> Failsafe::arm(const ClientId &client, const Message &msg,
     before = found->second;
   armed[msg.entry] = FailsafeEntry{msg.entry, msg.width, msg.reg, msg.expected, msg.frame};
   Message answer = armed_answer_(msg.entry, ArmResult::ARMED, msg.id);
-  // Kept before it is confirmed: a client told "armed" may stop, and a reboot of the
-  // gateway after that must still trigger it.
+  return once_kept_({Awaiting::What::ARMED, asker, client, answer, before, {}, 0}, now_us);
+}
+
+// Kept before it is confirmed: a client told "armed" may stop, and a reboot of the gateway after
+// that must still trigger the entry; and one told "disarmed" is never to have it come back.
+std::optional<Message> Failsafe::once_kept_(Awaiting waiting, uint64_t now_us) {
   save(now_us);
   if (!hooks_.save)
-    return answer;  // nothing is kept through a reboot anyway
-  awaiting_.push_back(Awaiting{asker, client, answer, before});
+    return waiting.answer;  // nothing is kept through a reboot anyway
+  awaiting_.push_back(std::move(waiting));
   return std::nullopt;
 }
 
 std::vector<Failsafe::Awaiting> Failsafe::saved(bool ok) {
   std::vector<Awaiting> done = std::move(awaiting_);
   awaiting_.clear();
+  handed_ = false;
+  failed_ = !ok;
   if (ok)
     return done;
-  // Not kept, so not armed: each entry goes back to what it held, newest first.
+  // Not kept, so not done: everything goes back to what it was, newest first.
   for (auto it = done.rbegin(); it != done.rend(); ++it) {
     auto known = clients_.find(it->client);
     if (known != clients_.end()) {
-      if (it->before)
-        known->second.armed[it->answer.entry] = *it->before;
-      else
+      if (it->what == Awaiting::What::GRANTED)
+        known->second.failsafe_us = it->failsafe_us;
+      else if (it->report)
+        known->second.triggered[it->answer.entry] = *it->report;
+      else if (it->entry)
+        known->second.armed[it->answer.entry] = *it->entry;
+      else if (it->what == Awaiting::What::ARMED)
         known->second.armed.erase(it->answer.entry);
     }
     it->answer.result = static_cast<uint8_t>(ArmResult::REFUSED);
     it->answer.detail = static_cast<uint16_t>(ArmRefusal::NOT_STORED);
   }
-  log_("fail-safe timeout: what was armed couldn't be saved");
+  log_("fail-safe timeout: what is held couldn't be saved");
   dirty_ = true;
   return done;
 }
 
-Message Failsafe::disarm(const ClientId &client, uint8_t entry, uint32_t id) {
+std::optional<Message> Failsafe::disarm(const ClientId &client, uint8_t entry, uint32_t id, uint64_t asker,
+                                        uint64_t now_us) {
   ArmRefusal refusal = triggered_refusal_(client, entry);
   if (refusal != ArmRefusal::NONE)
     return armed_answer_(entry, ArmResult::REFUSED, id, refusal);
   auto known = clients_.find(client);
-  if (known != clients_.end() && known->second.armed.erase(entry) != 0)
-    dirty_ = true;
-  return armed_answer_(entry, ArmResult::DISARMED, id);
+  std::optional<FailsafeEntry> before;
+  if (known != clients_.end()) {
+    auto found = known->second.armed.find(entry);
+    if (found != known->second.armed.end()) {
+      before = found->second;
+      known->second.armed.erase(found);
+    }
+  }
+  Message answer = armed_answer_(entry, ArmResult::DISARMED, id);
+  if (!before && !dirty_ && !handed_)
+    return answer;  // it holds none, and nor does what is kept
+  return once_kept_({Awaiting::What::ARMED, asker, client, answer, before, {}, 0}, now_us);
 }
 
 // An entry being triggered, or whose outcome isn't acknowledged, keeps its number: a report for
@@ -201,11 +232,21 @@ ArmRefusal Failsafe::triggered_refusal_(const ClientId &client, uint8_t entry) c
   return ArmRefusal::NONE;
 }
 
-Message Failsafe::ack_triggered(const ClientId &client, uint8_t entry, uint32_t id) {
+std::optional<Message> Failsafe::ack_triggered(const ClientId &client, uint8_t entry, uint32_t id, uint64_t asker,
+                                               uint64_t now_us) {
   auto known = clients_.find(client);
-  if (known != clients_.end() && known->second.triggered.erase(entry) != 0)
-    dirty_ = true;
-  return armed_answer_(entry, ArmResult::DISARMED, id);
+  std::optional<FailsafeOutcome> before;
+  if (known != clients_.end()) {
+    auto found = known->second.triggered.find(entry);
+    if (found != known->second.triggered.end()) {
+      before = found->second;
+      known->second.triggered.erase(found);
+    }
+  }
+  Message answer = armed_answer_(entry, ArmResult::DISARMED, id);
+  if (!before && !dirty_ && !handed_)
+    return answer;
+  return once_kept_({Awaiting::What::ACKNOWLEDGED, asker, client, answer, {}, before, 0}, now_us);
 }
 
 void Failsafe::stop(uint64_t now_us) {
@@ -295,7 +336,7 @@ void Failsafe::tick(uint64_t now_us) {
   if (!current_)
     next_(now_us);
   forget_(now_us);
-  if (dirty_ && since_us(now_us, saved_us_) >= SAVE_EVERY_US)
+  if (dirty_ && since_us(now_us, saved_us_) >= (failed_ ? SAVE_AGAIN_US : SAVE_EVERY_US))
     save(now_us);
 }
 
@@ -335,8 +376,15 @@ void Failsafe::on_message(const Message &message, uint64_t now_us) {
   FailsafeOutcome no_answer{entry.number, TriggeredOutcome::NO_ANSWER, entry.reg, 0, 0, 0};
   if (message.type == MessageType::FATE) {
     auto stage = static_cast<Stage>(message.stage);
-    if (stage == Stage::DROPPED || stage == Stage::PUMP_NAK)
+    auto reason = static_cast<DropReason>(message.detail);
+    if (stage == Stage::SENT && step == Step::READ) {
+      asked_us_ = message.stage_time_us;
+    } else if (step == Step::WRITE && stage == Stage::DROPPED &&
+               (reason == DropReason::EXPIRED || reason == DropReason::CANCELLED)) {
+      read_(now_us);  // it never went out: its reading had grown too old
+    } else if (stage == Stage::DROPPED || stage == Stage::PUMP_NAK) {
       done_(no_answer, now_us);
+    }
     return;
   }
   if (message.type != MessageType::ANSWER)
@@ -363,7 +411,11 @@ void Failsafe::on_message(const Message &message, uint64_t now_us) {
       // Someone changed it while the client was offline: theirs stands.
       done_({entry.number, TriggeredOutcome::SKIPPED, entry.reg, *value, 0, 0}, now_us);
     } else {
-      request_(bus::WRITE_TOKEN_CMD, entry.frame, Step::WRITE, now_us);
+      uint64_t since = since_us(now_us, asked_us_);
+      if (disturbed_ || since + 1000 > WITHIN_US)
+        read_(now_us);
+      else
+        request_(bus::WRITE_TOKEN_CMD, entry.frame, Step::WRITE, WITHIN_US - since, now_us);
     }
   } else {
     bool taken = !payload.empty() && payload[0] == 1;
@@ -391,12 +443,43 @@ void Failsafe::next_(uint64_t now_us) {
     known->second.armed.erase(found);
     current_ = std::make_pair(client, entry);
     dirty_ = true;
-    request_(bus::READ_TOKEN_CMD, read_request(entry.reg), Step::READ, now_us);
+    until_us_ = now_us + TRIGGER_US;
+    read_(now_us);
     return;
   }
 }
 
-void Failsafe::request_(uint8_t token, std::vector<uint8_t> frame, Step step, uint64_t now_us) {
+// What the current entry's register holds, as often as its write can't follow in time. In the end
+// it is given up on: nothing has been written then.
+void Failsafe::read_(uint64_t now_us) {
+  if (!current_)
+    return;
+  const FailsafeEntry entry = current_->second;
+  uint64_t left = since_us(until_us_, now_us);
+  if (left < 1000) {  // a time to live of 0 would be none at all
+    done_({entry.number, TriggeredOutcome::NO_ANSWER, entry.reg, 0, 0, 0}, now_us);
+    return;
+  }
+  disturbed_ = false;
+  asked_us_ = now_us;
+  request_(bus::READ_TOKEN_CMD, read_request(entry.reg), Step::READ, std::min(left, TRIGGER_US), now_us);
+}
+
+// A write to a register has passed through the gateway, or been answered. If it is another's, to
+// what is being restored, the reading may be from before it: read again. A write carries two
+// registers' worth, so its neighbors count too.
+void Failsafe::passed_(const void *client, uint16_t reg) {
+  if (client == this || !current_ || !pending_)
+    return;
+  int apart = int(reg) - int(current_->second.reg);
+  if (apart < -1 || apart > 1)
+    return;
+  disturbed_ = true;
+  if (pending_->second == Step::WRITE)
+    engine_.cancel(this, pending_->first, 0);  // if it waits yet, its fate has it read again
+}
+
+void Failsafe::request_(uint8_t token, std::vector<uint8_t> frame, Step step, uint64_t ttl_us, uint64_t now_us) {
   next_id_++;
   pending_ = std::make_pair(next_id_, step);
   Message request;
@@ -405,7 +488,7 @@ void Failsafe::request_(uint8_t token, std::vector<uint8_t> frame, Step step, ui
   request.address = bus::MODBUS40_ADDR;
   request.token = token;
   request.request_flags = request_flag::EXPECT_ANSWER;
-  request.ttl_ms = REQUEST_TTL_MS;
+  request.ttl_ms = ttl_us / 1000;
   request.frame = std::move(frame);
   engine_.submit(this, request, now_us);
 }
@@ -473,6 +556,7 @@ void Failsafe::save(uint64_t now_us) {
       f.read = outcome.read;
     }
   }
+  handed_ = true;
   hooks_.save(saved);
 }
 

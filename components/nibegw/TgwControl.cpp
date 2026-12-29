@@ -38,6 +38,12 @@ std::vector<Datagram> Control::handle(const uint8_t *data, size_t len, const Pee
   std::vector<Datagram> out;
   auto found = sessions_.find(from);
   Session *session = found == sessions_.end() ? nullptr : found->second.get();
+  if (session != nullptr && session->expires_us <= now_us) {
+    // Over, though no tick has said so yet: a gateway that was held up takes what came meanwhile
+    // before it ticks.
+    end_(from);
+    session = nullptr;
+  }
   Decoded d = decode(data, len);
   if (!d.ok()) {
     refused_(d, from, session, now_us, out);
@@ -80,7 +86,7 @@ std::vector<Datagram> Control::handle(const uint8_t *data, size_t len, const Pee
     case MessageType::DISARM:
     case MessageType::ACK_TRIGGERED: {
       auto answer = failsafe_answer_(*session, msg, now_us);
-      if (answer)  // an ARM's waits until its entry is kept
+      if (answer)  // or it waits until what it says is kept
         send_(*session, *answer, out);
       break;
     }
@@ -173,6 +179,7 @@ void Control::hello_(const Decoded &d, const uint8_t *data, size_t len, const Pe
   const Option *asked = find_option(msg.options, Tag::SUBSCRIBE);
   auto session = std::make_unique<Session>();
   session->addr = from;
+  session->serial = ++next_serial_;
   session->subscribe = asked != nullptr ? asked->as_uint() & KNOWN_SUBSCRIPTIONS : 0;
   session->lease_us = uint64_t(lease_s) * 1000000;
   session->health_interval_us = uint64_t(health_s) * 1000000;
@@ -185,7 +192,12 @@ void Control::hello_(const Decoded &d, const uint8_t *data, size_t len, const Pe
   welcome.gw_time_us = now_us;
   auto &o = welcome.options;
   o.push_back(Option::u32(Tag::BOOT_ID, s.boot_id));
-  o.push_back(Option::u32(Tag::FEATURES, BASE_FEATURES | (s.has_psk ? feature::AUTH | feature::FAILSAFE : 0)));
+  uint32_t features = BASE_FEATURES;
+  if (s.has_psk)
+    features |= feature::AUTH | feature::FAILSAFE;
+  if (s.has_psk && s.failsafe.save)
+    features |= feature::CONFIRMED_IS_STORED;
+  o.push_back(Option::u32(Tag::FEATURES, features));
   if (s.has_psk) {
     uint8_t gateway_nonce[NONCE_LEN];
     if (s.random)
@@ -216,34 +228,46 @@ void Control::hello_(const Decoded &d, const uint8_t *data, size_t len, const Pe
   o.push_back(Option::u32(Tag::SUBSCRIBE, session->subscribe));
   o.push_back(Option::u16(Tag::LEASE_S, lease_s));
   o.push_back(Option::u16(Tag::HEALTH_INTERVAL_S, health_s));
-  std::vector<Message> reports;
+  bool waits = false;
   const Option *asked_failsafe = find_option(msg.options, Tag::FAILSAFE);
   const Option *client_id = find_option(msg.options, Tag::CLIENT_ID);
   if (asked_failsafe != nullptr && client_id != nullptr && session->has_key && failsafe_) {
     const auto &v = asked_failsafe->value;
     ClientId client(client_id->value.begin(), client_id->value.end());
-    auto granted_as = failsafe_->grant(client, v[0] | (v[1] << 8), v[2], now_us);
-    if (granted_as) {
-      auto [seconds, entries] = *granted_as;
-      session->failsafe_entries = entries;
-      session->failsafe_s = seconds;
+    auto granted = failsafe_->grant(client, v[0] | (v[1] << 8), v[2], session->serial, now_us);
+    if (granted) {
+      session->failsafe_entries = granted->entries;
       session->client = client;
+      waits = granted->waits;
       failsafe_->heard(client, now_us);
-      auto [armed, triggered] = failsafe_->counts(client);
-      Option granted = Option::u16(Tag::FAILSAFE, seconds);
-      granted.value.push_back(entries);
-      granted.value.push_back(std::min<size_t>(armed, 0xFF));
-      granted.value.push_back(std::min<size_t>(triggered, 0xFF));
-      o.push_back(granted);
-      reports = failsafe_->reports(client, now_us);
     }
   }
 
   Session &added = *session;
   sessions_[from] = std::move(session);
-  send_(added, welcome, out);
-  for (const auto &report : reports)
-    send_(added, report, out);
+  if (waits)
+    added.welcome = std::move(welcome);
+  else
+    welcome_(added, std::move(welcome), now_us, out);
+}
+
+// With what the fail-safe timeout holds for its client now, and the reports waiting for it.
+void Control::welcome_(Session &session, Message welcome, uint64_t now_us, std::vector<Datagram> &out) {
+  welcome.gw_time_us = now_us;
+  if (!session.failsafe_entries || !failsafe_) {
+    send_(session, welcome, out);
+    return;
+  }
+  session.failsafe_s = failsafe_->failsafe_s(session.client);
+  auto [armed, triggered] = failsafe_->counts(session.client);
+  Option granted = Option::u16(Tag::FAILSAFE, session.failsafe_s);
+  granted.value.push_back(session.failsafe_entries);
+  granted.value.push_back(std::min<size_t>(armed, 0xFF));
+  granted.value.push_back(std::min<size_t>(triggered, 0xFF));
+  welcome.options.push_back(granted);
+  send_(session, welcome, out);
+  for (const auto &report : failsafe_->reports(session.client, now_us))
+    send_(session, report, out);
 }
 
 std::optional<Message> Control::failsafe_answer_(const Session &session, const Message &msg, uint64_t now_us) {
@@ -256,12 +280,12 @@ std::optional<Message> Control::failsafe_answer_(const Session &session, const M
     answer->result = static_cast<uint8_t>(ArmResult::REFUSED);
     answer->detail = static_cast<uint16_t>(ArmRefusal::NOT_GRANTED);
   } else if (msg.type == MessageType::ARM) {
-    answer = failsafe_->arm(session.client, msg, session.failsafe_entries, session.failsafe_s, asker_(session.addr),
-                           now_us);
+    answer =
+        failsafe_->arm(session.client, msg, session.failsafe_entries, session.failsafe_s, session.serial, now_us);
   } else if (msg.type == MessageType::DISARM) {
-    answer = failsafe_->disarm(session.client, msg.entry, msg.id);
+    answer = failsafe_->disarm(session.client, msg.entry, msg.id, session.serial, now_us);
   } else {
-    answer = failsafe_->ack_triggered(session.client, msg.entry, msg.id);
+    answer = failsafe_->ack_triggered(session.client, msg.entry, msg.id, session.serial, now_us);
   }
   if (answer)
     answer->gw_time_us = now_us;
@@ -273,13 +297,21 @@ std::vector<Datagram> Control::saved(bool ok, uint64_t now_us) {
   if (!failsafe_)
     return out;
   for (auto &waiting : failsafe_->saved(ok)) {
-    // To the session that asked, if it is still there: one that went meanwhile sends the
-    // ARM again in its next, and learns then.
+    // To the session that asked, if it is still there: a client whose session ended meanwhile
+    // asks again in its next, and learns then.
     for (auto &[addr, session] : sessions_) {
-      if (asker_(addr) == waiting.asker && session->client == waiting.client) {
-        waiting.answer.gw_time_us = now_us;
-        send_(*session, waiting.answer, out);
+      if (session->serial != waiting.asker)
+        continue;
+      if (waiting.what == Failsafe::Awaiting::What::GRANTED) {
+        if (session->welcome) {
+          Message welcome = std::move(*session->welcome);
+          session->welcome.reset();
+          welcome_(*session, std::move(welcome), now_us, out);
+        }
+        continue;
       }
+      waiting.answer.gw_time_us = now_us;
+      send_(*session, waiting.answer, out);
     }
   }
   return out;
@@ -292,6 +324,8 @@ std::vector<Datagram> Control::on_exchange(const Exchange &exchange) {
   auto replied = engine_.on_exchange(exchange);
   const void *owner = replied ? replied->owner : nullptr;
   for (auto &[addr, session] : sessions_) {
+    if (session->welcome)
+      continue;
     bool own = owner != nullptr && owner == session.get();
     if (!((session->subscribe & subscription::FRAMES_ALL) || (own && (session->subscribe & subscription::FRAMES_OWN))))
       continue;
@@ -328,7 +362,7 @@ std::vector<Datagram> Control::tick(uint64_t now_us) {
   bool changed = active != bus_active_;
   bus_active_ = active;
   for (auto &[addr, session] : sessions_) {
-    if (!(session->subscribe & subscription::HEALTH))
+    if (session->welcome || !(session->subscribe & subscription::HEALTH))
       continue;
     if (changed || now_us >= session->next_health_us) {
       session->next_health_us = now_us + session->health_interval_us;
@@ -463,7 +497,7 @@ void Control::flush_(std::vector<Datagram> &out, uint64_t now_us) {
     return;
   for (const auto &[client, report] : failsafe_->just_triggered(now_us)) {
     for (auto &[addr, session] : sessions_) {
-      if (session->failsafe_entries && session->client == client)
+      if (!session->welcome && session->failsafe_entries && session->client == client)
         send_(*session, report, out);
     }
   }

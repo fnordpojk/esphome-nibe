@@ -356,17 +356,17 @@ void NibeGwComponent::setup_thermaestro_() {
 #endif
   };
   if (s.has_psk) {
-    // The fail-safe timeout saves an ARM at once, entries as they trigger, and a disarm or an
-    // acknowledgment within ten minutes. Each save goes to flash on the next pass with no
-    // telegram under way, so a flash write never holds up a reply to the pump; an ARM is
-    // confirmed once it is written. A reboot before a triggering is written triggers the entry
+    // The fail-safe timeout saves what a client arms, disarms or acknowledges, and entries as
+    // they trigger. Each save goes to flash on the next pass with no telegram under way, so a
+    // flash write never holds up a reply to the pump; the client is answered once it is
+    // written. A reboot before a triggering is written triggers the entry
     // again, and its read shows that it is back already. The keys keep the names the entries
     // were first saved under: another name would be another slot, and what is armed would be lost.
     t.failsafe_saved =global_preferences->make_preference<tgw::FailsafeSaved>(
         fnv1_hash("nibegw_thermaestro_deadman_clients"), true);
     s.failsafe.load = [&t](tgw::FailsafeSaved &saved) { return t.failsafe_saved.load(&saved); };
     s.failsafe.save = [&t](const tgw::FailsafeSaved &saved) {
-      t.failsafe_saved.save(&saved);
+      t.failsafe_taken = t.failsafe_saved.save(&saved);
       t.failsafe_unsynced = true;
     };
     s.failsafe.log = [](const std::string &text) { ESP_LOGW(TAG, "%s", text.c_str()); };
@@ -427,7 +427,7 @@ void NibeGwComponent::run_thermaestro_() {
 
   if (t.failsafe_unsynced && !gw_->messageStillOnProgress()) {
     t.failsafe_unsynced = false;
-    bool ok = global_preferences->sync();
+    bool ok = global_preferences->sync() && t.failsafe_taken;
     send_thermaestro_(t.control->saved(ok, now_us_()));
   }
 }

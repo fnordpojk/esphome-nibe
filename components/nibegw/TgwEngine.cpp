@@ -217,6 +217,8 @@ std::optional<RequestMeta> Engine::on_exchange(const Exchange &exchange) {
       Taken taken{sent.meta, replying_sent_us_, register_of(sent.data)};
       if (key == WRITE_KEY) {
         writes_.push_back(taken);
+        if (on_write)
+          on_write(taken.meta.owner, taken.reg);
       } else if (key == READ_KEY) {
         reads_[taken.reg].push_back(taken);
       }
@@ -248,6 +250,8 @@ std::optional<RequestMeta> Engine::on_exchange(const Exchange &exchange) {
     bool ambiguous = writes_.size() > 1;
     Taken written = writes_.front();
     writes_.pop_front();
+    if (on_write)
+      on_write(written.meta.owner, written.reg);
     if (expects_answer(written.meta)) {
       if (ambiguous)
         stats.ambiguous_answers++;
@@ -285,6 +289,8 @@ void Engine::tick(uint64_t now_us) {
   for (auto it = writes_.begin(); it != writes_.end();) {
     if (overdue_(*it, now_us)) {
       timeout_(*it, now_us);
+      if (on_write)
+        on_write(it->meta.owner, it->reg);
       it = writes_.erase(it);
     } else {
       ++it;

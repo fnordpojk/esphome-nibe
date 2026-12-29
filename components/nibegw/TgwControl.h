@@ -103,8 +103,8 @@ class Control {
   // The gateway is stopping: report the queued requests as dropped. The fail-safe timeout keeps
   // what it hasn't triggered yet, for after the restart.
   std::vector<Datagram> shutdown(uint64_t now_us);
-  // What the fail-safe timeout handed to its `save` hook is written (`ok`), or couldn't be: the ARMs
-  // waiting for it are answered.
+  // What the fail-safe timeout handed to its `save` hook is written (`ok`), or couldn't be: what
+  // waits for it is answered.
   std::vector<Datagram> saved(bool ok, uint64_t now_us);
   void note_loop_gap(uint32_t gap_ms);
   void note_reply_prep(uint32_t prep_us);
@@ -123,6 +123,8 @@ class Control {
  private:
   struct Session {
     Peer addr;
+    uint64_t serial{0};  // no other session has had it, from the same address neither
+    std::optional<Message> welcome;  // its WELCOME, while what it grants isn't kept yet
     uint32_t subscribe{0};
     uint64_t lease_us{0};
     uint64_t health_interval_us{0};
@@ -140,12 +142,9 @@ class Control {
     ClientId client;              // the client it said it is (CLIENT_ID), whose entries it may arm
   };
 
-  static uint64_t asker_(const Peer &peer) {
-    return (uint64_t(peer.ip) << 16) | peer.port;
-  }
-
   void hello_(const Decoded &d, const uint8_t *data, size_t len, const Peer &from, uint64_t now_us,
               std::vector<Datagram> &out);
+  void welcome_(Session &session, Message welcome, uint64_t now_us, std::vector<Datagram> &out);
   void refused_(const Decoded &d, const Peer &from, Session *session, uint64_t now_us, std::vector<Datagram> &out);
   bool signature_ok_(Session &session, const Decoded &d, const uint8_t *data, size_t len, uint64_t now_us,
                      std::vector<Datagram> &out);
@@ -165,6 +164,7 @@ class Control {
   std::map<Peer, std::unique_ptr<Session>> sessions_;
   std::map<Peer, uint64_t> last_error_us_;
   bool bus_active_{false};
+  uint64_t next_serial_{0};
   std::unique_ptr<Failsafe> failsafe_;
 };
 

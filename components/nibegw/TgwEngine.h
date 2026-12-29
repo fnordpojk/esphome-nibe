@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -135,6 +136,9 @@ class Engine {
   std::map<request_key_type, size_t> depths() const;
 
   EngineStats stats;
+  // Told of each write to a register, with whose it is (nullptr: a plain request's), as the pump
+  // takes it and again once it is answered or given up on: until then the register may change.
+  std::function<void(const void *, uint16_t)> on_write;
 
  private:
   struct Taken {
