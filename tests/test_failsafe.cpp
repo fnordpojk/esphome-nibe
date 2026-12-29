@@ -60,6 +60,7 @@ struct Gateway {
   tgw::BusStats bus;
   tgw::Engine engine{queues, {READ_KEY, WRITE_KEY}, 3};
   std::unique_ptr<tgw::Control> control;
+  uint8_t drawn{0};  // added to what is drawn at random: another value, another draw
 
   explicit Gateway(std::shared_ptr<Store> store = nullptr, bool with_psk = true) {
     tgw::ControlSettings s;
@@ -67,9 +68,9 @@ struct Gateway {
     s.plain_read_port = 9999;
     s.acknowledged = {0x20};
     s.impl_version = "test";
-    s.random = [](uint8_t *out, size_t len) {
+    s.random = [this](uint8_t *out, size_t len) {
       for (size_t i = 0; i < len; i++)
-        out[i] = 0x20 + i;
+        out[i] = 0x20 + i + drawn;
     };
     if (with_psk) {
       s.has_psk = true;
@@ -798,4 +799,207 @@ TEST(since_us_is_never_negative) {
   CHECK(tgw::since_us(4, 10) == 0);
   CHECK(tgw::since_us(0, UINT64_MAX) == 0);
   CHECK(tgw::since_us(UINT64_MAX, 0) == UINT64_MAX);
+}
+
+// What a client can be sure of after it has given a request up, and as it comes back. Case for case
+// as the Python gateway's test_late.py.
+
+namespace {
+
+std::vector<uint8_t> on_its_way(Client &client, const tgw::Message &msg) {
+  return tgw::encode(msg, client.key.data(), ++client.seq);
+}
+
+tgw::Message write_of(uint32_t value = 7, uint16_t ttl_ms = 1000) {
+  tgw::Message m;
+  m.type = MessageType::REQUEST;
+  m.id = 50;
+  m.address = 0x20;
+  m.token = 0x6B;
+  m.request_flags = 1;  // EXPECT_ANSWER
+  m.ttl_ms = ttl_ms;
+  m.answer_timeout_ms = 5000;
+  m.frame = write_request(OFFSET, value);
+  return m;
+}
+
+// Whether the pump is sent what arrives now, half a second later: well within its time.
+bool carried_out(Gateway &g, const std::vector<uint8_t> &datagram, uint64_t now_us, const tgw::Peer &from = A) {
+  g.control->handle(datagram.data(), datagram.size(), from, now_us);
+  Pump pump{g, {{OFFSET, SET}}};
+  pump.cycle(now_us + S / 2);
+  return !pump.writes.empty();
+}
+
+}  // namespace
+
+TEST(late_a_requests_time_counts_from_when_it_arrives) {
+  Gateway g;
+  Client client(g, A, 0);
+  CHECK(carried_out(g, on_its_way(client, write_of()), 79 * S));
+}
+
+TEST(late_without_a_key_nothing_ever_refuses_one) {
+  Gateway g(nullptr, false);
+  tgw::Message hello;
+  hello.type = MessageType::HELLO;
+  hello.id = 1;
+  auto first = tgw::encode(hello);
+  auto late = tgw::encode(write_of());
+  g.control->handle(first.data(), first.size(), A, 0);
+  auto cancel = tgw::encode(simple(MessageType::CANCEL, 0, 50));
+  g.control->handle(cancel.data(), cancel.size(), A, 20 * S);
+  g.control->handle(first.data(), first.size(), A, 30 * S);
+  CHECK(carried_out(g, late, 79 * S));
+  CHECK(carried_out(g, late, 81 * S));
+}
+
+TEST(late_once_a_later_message_is_answered_nothing_sent_before_it_is_taken) {
+  Gateway g;
+  Client client(g, A, 0);
+  auto late = on_its_way(client, write_of());
+  auto answer = client.send(simple(MessageType::CANCEL, 0, 50), 20 * S);
+  CHECK(answer.size() == 1 && answer[0].type == MessageType::ERROR && answer[0].id == 50 &&
+        answer[0].code == static_cast<uint16_t>(tgw::ErrorCode::UNKNOWN_REQUEST));
+  CHECK(!carried_out(g, late, 79 * S));
+}
+
+TEST(late_one_that_waits_there_is_canceled_and_doesnt_come_twice) {
+  Gateway g;
+  Client client(g, A, 0);
+  auto sent = on_its_way(client, write_of(7, 60000));
+  g.control->handle(sent.data(), sent.size(), A, 1 * S);
+  auto answer = client.send(simple(MessageType::CANCEL, 0, 50), 2 * S);
+  CHECK(answer.size() == 1 && answer[0].type == MessageType::FATE &&
+        answer[0].stage == static_cast<uint8_t>(tgw::Stage::DROPPED) &&
+        answer[0].detail == static_cast<uint16_t>(tgw::DropReason::CANCELLED));
+  CHECK(!carried_out(g, sent, 3 * S));
+}
+
+TEST(late_a_message_still_unanswered_rules_nothing_out) {
+  Gateway g;
+  Client client(g, A, 0);
+  auto late = on_its_way(client, write_of());
+  on_its_way(client, simple(MessageType::CANCEL, 0, 50));  // lost
+  CHECK(carried_out(g, late, 79 * S));
+}
+
+TEST(late_sent_right_after_an_answer_it_comes_within_the_lease_or_never) {
+  for (uint64_t arrives_s : {29, 31}) {
+    Gateway g;
+    Client client(g, A, 15 * S, {tgw::Option::u16(Tag::LEASE_S, 10)});
+    auto earlier = on_its_way(client, simple(MessageType::KEEPALIVE));
+    CHECK(client.send(simple(MessageType::CANCEL, 0, 9), 20 * S).size() == 1);
+    auto late = on_its_way(client, write_of());
+    for (uint64_t t = 21; t < arrives_s; t++) {
+      g.control->handle(earlier.data(), earlier.size(), A, t * S);  // refused, and renews nothing
+      g.control->tick(t * S);
+    }
+    g.control->tick(arrives_s * S);
+    CHECK(carried_out(g, late, arrives_s * S) == (arrives_s == 29));
+  }
+}
+
+TEST(late_a_new_session_from_the_same_address_ends_the_one_before) {
+  Gateway g;
+  Client before(g, A, 0);
+  before.seq = 100;
+  auto late = on_its_way(before, write_of());
+  g.drawn = 1;
+  Client again(g, A, 20 * S);
+  CHECK(before.key != again.key);
+  CHECK(!carried_out(g, late, 79 * S));
+}
+
+TEST(late_nor_is_what_waits_in_the_earlier_one_carried_out) {
+  Gateway g;
+  Client before(g, A, 0);
+  before.send(write_of(7, 60000), 1 * S);
+  Client again(g, A, 20 * S);
+  Pump pump{g, {{OFFSET, SET}}};
+  pump.cycle(21 * S);
+  CHECK(pump.writes.empty());
+}
+
+TEST(late_one_from_another_address_doesnt) {
+  Gateway g;
+  Client before(g, A, 0);
+  auto late = on_its_way(before, write_of());
+  Client again(g, B, 20 * S);
+  again.send(simple(MessageType::CANCEL, 0, 50), 21 * S);
+  CHECK(carried_out(g, late, 79 * S));
+}
+
+TEST(late_a_late_datagram_keeps_the_earlier_session_going) {
+  Gateway g;
+  Client before(g, A, 0);
+  auto first = on_its_way(before, simple(MessageType::KEEPALIVE)), second = on_its_way(before, write_of());
+  g.control->handle(first.data(), first.size(), A, 119 * S);
+  g.control->tick(200 * S);
+  CHECK(carried_out(g, second, 201 * S));
+}
+
+TEST(late_the_earlier_sessions_own_key_ends_it_whatever_was_sent) {
+  Gateway g;
+  Client before(g, A, 0);
+  auto late = on_its_way(before, write_of());
+  before.seq = 0xFFFFFFFE;
+  CHECK(before.send(simple(MessageType::CANCEL, 0, 1), 20 * S).size() == 1);
+  CHECK(!carried_out(g, late, 79 * S));
+}
+
+TEST(late_a_gateway_started_again_takes_nothing_from_before) {
+  Gateway old;
+  Client before(old, A, 0);
+  auto late = on_its_way(before, write_of());
+  Gateway g;
+  CHECK(!carried_out(g, late, 1 * S));
+}
+
+TEST(late_the_counts_and_reports_say_nothing_of_an_entry_being_triggered) {
+  Gateway g;
+  Client(g, A, 0, {asking(300)}).send(arm(0), 1 * S);
+  Pump pump{g, {{OFFSET, SET}}};
+  g.control->tick(302 * S);
+  Client back(g, B, 303 * S, {asking(300)});
+  CHECK(test::hex(failsafe_option(back.welcome)) == test::hex({0x2C, 0x01, 16, 0, 0}));
+  CHECK(back.after_welcome.empty());
+  pump.cycle(304 * S, {0x69});
+  CHECK(pump.writes.empty());
+  pump.cycle(363 * S, {0x6B});  // the write waited 59 s for its token
+  CHECK((pump.writes == Writes{{OFFSET, FOUND}}));
+}
+
+TEST(late_the_entry_itself_says_whether_it_is_being_triggered) {
+  for (bool arms : {false, true}) {
+    Gateway g;
+    Client(g, A, 0, {asking(300)}).send(arm(0), 1 * S);
+    Pump pump{g, {{OFFSET, SET}}};
+    g.control->tick(302 * S);
+    Client back(g, B, 303 * S, {asking(300)});
+    auto ask = arms ? arm(0) : simple(MessageType::DISARM, 0, 20);
+    CHECK(is_answer(back.send(ask, 303 * S + 1), ArmResult::REFUSED, ArmRefusal::TRIGGERED));
+    pump.cycle(304 * S, {0x69});
+    CHECK(is_answer(back.send(ask, 305 * S), ArmResult::REFUSED, ArmRefusal::TRIGGERED));
+    pump.cycle(306 * S, {0x6B});
+    CHECK((pump.writes == Writes{{OFFSET, FOUND}}));
+    CHECK(is_answer(back.send(ask, 307 * S), ArmResult::REFUSED, ArmRefusal::TRIGGERED));
+    back.send(simple(MessageType::ACK_TRIGGERED, 0, 21), 308 * S);
+    CHECK(is_answer(back.send(ask, 309 * S), arms ? ArmResult::ARMED : ArmResult::DISARMED));
+    pump.run(310 * S, 500 * S);
+    CHECK((pump.writes == Writes{{OFFSET, FOUND}}));
+  }
+}
+
+TEST(late_an_entry_waiting_its_turn_to_trigger_isnt_triggered_once_disarmed) {
+  Gateway g;
+  Client first(g, A, 0, {asking(300)});
+  first.send(arm(0), 1 * S);
+  first.send(arm(1, 47012, 5, 9), 1 * S);
+  Pump pump{g, {{OFFSET, SET}, {47012, 5}}};
+  g.control->tick(302 * S);
+  Client back(g, B, 303 * S, {asking(300)});
+  CHECK(is_answer(back.send(simple(MessageType::DISARM, 1, 20), 304 * S), ArmResult::DISARMED));
+  pump.run(305 * S, 400 * S);
+  CHECK((pump.writes == Writes{{OFFSET, FOUND}}));
 }
