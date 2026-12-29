@@ -110,8 +110,13 @@ std::vector<tgw::Message> written(Gateway &g, const tgw::Peer &to, uint64_t now_
   return decoded_to(g.control->saved(ok, now_us), to);
 }
 
+// The pump takes the write that waits, and answers it.
+void taken(Gateway &g, uint64_t now_us);
+std::vector<uint8_t> write_request(uint16_t reg, uint32_t value);
+
 // An authenticated session, with its signing state.
 struct Client {
+  Gateway &gateway;
   tgw::Control &control;
   tgw::Peer addr;
   std::vector<uint8_t> key = std::vector<uint8_t>(32);
@@ -122,7 +127,7 @@ struct Client {
   // `kept`: whether what its WELCOME waits for, if it does, can be.
   Client(Gateway &g, const tgw::Peer &a, uint64_t now_us, std::vector<tgw::Option> options = {},
          const std::vector<uint8_t> &client = THERMAESTRO, bool kept = true)
-      : control(*g.control), addr(a) {
+      : gateway(g), control(*g.control), addr(a) {
     tgw::Message hello;
     hello.type = MessageType::HELLO;
     hello.id = 1;
@@ -149,6 +154,26 @@ struct Client {
   std::vector<tgw::Message> send(const tgw::Message &msg, uint64_t now_us) {
     auto data = tgw::encode(msg, key.data(), ++seq);
     return decoded_to(control.handle(data.data(), data.size(), addr, now_us), addr);
+  }
+
+  void writes(uint16_t reg, uint32_t value, uint64_t now_us) {
+    tgw::Message m;
+    m.type = MessageType::REQUEST;
+    m.id = 9000;
+    m.address = 0x20;
+    m.token = 0x6B;
+    m.frame = write_request(reg, value);
+    send(m, now_us);
+  }
+
+  // An entry is armed, and then its value written.
+  std::vector<tgw::Message> changes(const tgw::Message &msg, uint64_t now_us) {
+    auto answers = send(msg, now_us);
+    if (answers.empty() || answers[0].result == static_cast<uint8_t>(ArmResult::ARMED)) {
+      writes(msg.reg, msg.expected, now_us);
+      taken(gateway, now_us);
+    }
+    return answers;
   }
 };
 
@@ -229,6 +254,8 @@ struct Pump {
   std::map<uint16_t, uint32_t> registers;
   std::vector<std::pair<uint16_t, uint32_t>> writes;
   std::vector<tgw::Datagram> sent;  // what the gateway sent the clients meanwhile
+  bool refuses{false};              // it says no to a write, and doesn't do it
+  bool silent{false};               // it takes a request, and doesn't answer it
 
   Pump(Gateway &gateway, std::map<uint16_t, uint32_t> values) : g(gateway), registers(std::move(values)) {}
 
@@ -251,7 +278,7 @@ struct Pump {
         data.insert(data.end(), reply->begin(), reply->end());
       exchange(data, reply ? tgw::Exchange::Reply::QUEUED : tgw::Exchange::Reply::NONE, reply ? reply->size() : 0,
                now_us, reply ? now_us : 0);
-      if (!reply)
+      if (!reply || silent)
         continue;
       uint16_t reg = (*reply)[3] | ((*reply)[4] << 8);
       std::vector<uint8_t> answer;
@@ -261,9 +288,11 @@ struct Pump {
                                  uint8_t(value >> 16), uint8_t(value >> 24)});
       } else {
         uint32_t value = ((*reply)[5] | ((*reply)[6] << 8)) & 0xFFFF;
-        registers[reg] = value;
-        writes.emplace_back(reg, value);
-        answer = telegram(0x6C, {0x01});
+        if (!refuses) {
+          registers[reg] = value;
+          writes.emplace_back(reg, value);
+        }
+        answer = telegram(0x6C, {uint8_t(refuses ? 0 : 1)});
       }
       exchange(answer, tgw::Exchange::Reply::NONE, 0, now_us + 1000, 0);
     }
@@ -277,6 +306,10 @@ struct Pump {
     }
   }
 };
+
+void taken(Gateway &g, uint64_t now_us) {
+  Pump(g, {}).cycle(now_us, {0x6B});
+}
 
 using Writes = std::vector<std::pair<uint16_t, uint32_t>>;
 
@@ -304,7 +337,7 @@ std::set<uint8_t> armed_numbers(const Gateway &g, const std::vector<uint8_t> &cl
 std::shared_ptr<Store> firing_saved(bool past_read) {
   auto store = std::make_shared<Store>();
   Gateway g(store);
-  Client(g, A, 0, {asking(300), lasting()}).send(arm(), 299 * S);
+  Client(g, A, 0, {asking(300), lasting()}).changes(arm(), 299 * S);
   written(g, A, 299 * S);
   Pump pump{g, {{OFFSET, SET}}};
   g.control->tick(599 * S);  // the read is queued
@@ -324,7 +357,7 @@ TEST(failsafe_granted_only_with_a_key_and_when_asked) {
   CHECK(opt(granted.welcome, Tag::FEATURES) & tgw::feature::FAILSAFE);
   Client plain(g, B, 0);
   CHECK(failsafe_option(plain.welcome).empty());
-  CHECK(is_answer(plain.send(arm(), 1), ArmResult::REFUSED, ArmRefusal::NOT_GRANTED));
+  CHECK(is_answer(plain.changes(arm(), 1), ArmResult::REFUSED, ArmRefusal::NOT_GRANTED));
 
   Gateway keyless(nullptr, false);
   tgw::Message hello;
@@ -341,7 +374,7 @@ TEST(failsafe_granted_only_with_a_key_and_when_asked) {
 TEST(failsafe_what_arm_refuses) {
   Gateway g;
   Client client(g, A, 0, {asking(900, 4)});
-  CHECK(is_answer(client.send(arm(4), 1), ArmResult::REFUSED, ArmRefusal::NO_SUCH_ENTRY));
+  CHECK(is_answer(client.changes(arm(4), 1), ArmResult::REFUSED, ArmRefusal::NO_SUCH_ENTRY));
   tgw::Message m = arm();
   m.width = 3;
   CHECK(is_answer(client.send(m, 1), ArmResult::REFUSED, ArmRefusal::BAD_WIDTH));
@@ -351,7 +384,7 @@ TEST(failsafe_what_arm_refuses) {
   m = arm();
   m.reg = 47012;
   CHECK(is_answer(client.send(m, 1), ArmResult::REFUSED, ArmRefusal::REGISTER_MISMATCH));
-  auto armed = client.send(arm(), 2);
+  auto armed = client.changes(arm(), 2);
   CHECK(is_answer(armed, ArmResult::ARMED));
   CHECK(armed.at(0).id == 10 && armed.at(0).gw_time_us == 2);
 }
@@ -359,7 +392,7 @@ TEST(failsafe_what_arm_refuses) {
 TEST(failsafe_an_offline_client_has_its_change_restored_and_hears_of_it) {
   Gateway g;
   Client client(g, A, 0, {asking()});
-  client.send(arm(), 1 * S);
+  client.changes(arm(), 1 * S);
   Pump pump{g, {{OFFSET, SET}}};
   pump.run(2 * S, 899 * S, 60 * S);
   CHECK(pump.writes.empty());  // still within its fail-safe timeout
@@ -382,7 +415,7 @@ TEST(failsafe_an_offline_client_has_its_change_restored_and_hears_of_it) {
 
 TEST(failsafe_a_change_made_by_someone_else_is_never_written_over) {
   Gateway g;
-  Client(g, A, 0, {asking()}).send(arm(), 1 * S);
+  Client(g, A, 0, {asking()}).changes(arm(), 1 * S);
   Pump pump{g, {{OFFSET, 0x0001}}};  // set to +1 at the pump while Thermaestro was away
   pump.run(901 * S, 910 * S);
   CHECK(pump.writes.empty());
@@ -398,7 +431,7 @@ TEST(failsafe_a_change_made_by_someone_else_is_never_written_over) {
 TEST(failsafe_any_message_from_the_client_keeps_it_from_triggering_and_disarm_ends_it) {
   Gateway g;
   Client client(g, A, 0, {asking(), lasting()});
-  client.send(arm(), 1 * S);
+  client.changes(arm(), 1 * S);
   Pump pump{g, {{OFFSET, SET}}};
   for (uint64_t t = 500; t < 3000; t += 500) {
     client.send(simple(MessageType::KEEPALIVE), t * S);
@@ -413,8 +446,8 @@ TEST(failsafe_any_message_from_the_client_keeps_it_from_triggering_and_disarm_en
 TEST(failsafe_a_client_back_meanwhile_stops_the_triggering_after_the_entry_under_way) {
   Gateway g;
   Client client(g, A, 0, {asking()});
-  client.send(arm(0), 1 * S);
-  client.send(arm(1, 47376, 0xFF6A, 0x0096), 1 * S);
+  client.changes(arm(0), 1 * S);
+  client.changes(arm(1, 47376, 0xFF6A, 0x0096), 1 * S);
   Pump pump{g, {{OFFSET, SET}, {47376, 0xFF6A}}};
   g.control->tick(901 * S);  // entry 0's read is queued
   Client back(g, A, 901 * S + 1, {asking()});
@@ -427,24 +460,24 @@ TEST(failsafe_an_entry_keeps_its_number_until_its_outcome_is_acknowledged) {
   // Being triggered, or triggered and not acknowledged, an entry is neither armed anew nor
   // disarmed: a report for it is always for what the client armed last.
   Gateway g;
-  Client(g, A, 0, {asking(300)}).send(arm(0), 1 * S);
+  Client(g, A, 0, {asking(300)}).changes(arm(0), 1 * S);
   Pump pump{g, {{OFFSET, SET}}};
   g.control->tick(302 * S);  // offline: its read is queued
   Client back(g, A, 302 * S + 1, {asking(300)});
-  CHECK(is_answer(back.send(arm(0, OFFSET, 0x0003), 303 * S), ArmResult::REFUSED, ArmRefusal::TRIGGERED));
+  CHECK(is_answer(back.changes(arm(0, OFFSET, 0x0003), 303 * S), ArmResult::REFUSED, ArmRefusal::TRIGGERED));
   CHECK(is_answer(back.send(simple(MessageType::DISARM, 0, 20), 303 * S), ArmResult::REFUSED, ArmRefusal::TRIGGERED));
   pump.run(304 * S, 310 * S);
   CHECK((pump.writes == Writes{{OFFSET, FOUND}}));  // the triggering under way, as it was armed
-  CHECK(is_answer(back.send(arm(0, OFFSET, 0x0003), 311 * S), ArmResult::REFUSED, ArmRefusal::TRIGGERED));
+  CHECK(is_answer(back.changes(arm(0, OFFSET, 0x0003), 311 * S), ArmResult::REFUSED, ArmRefusal::TRIGGERED));
   CHECK(is_answer(back.send(simple(MessageType::ACK_TRIGGERED, 0, 21), 312 * S), ArmResult::DISARMED));
-  CHECK(is_answer(back.send(arm(0, OFFSET, 0x0003), 313 * S), ArmResult::ARMED));
+  CHECK(is_answer(back.changes(arm(0, OFFSET, 0x0003), 313 * S), ArmResult::ARMED));
 }
 
 TEST(failsafe_an_entry_that_triggers_once_a_client_is_back_is_reported_at_once) {
   // The entry under way as a session starts isn't in its WELCOME: it is reported as it
   // finishes, not only at the next one.
   Gateway g;
-  Client(g, A, 0, {asking(300)}).send(arm(0), 1 * S);
+  Client(g, A, 0, {asking(300)}).changes(arm(0), 1 * S);
   Pump pump{g, {{OFFSET, 0x0001}}};  // set at the pump meanwhile
   g.control->tick(302 * S);          // its read is queued
   Client back(g, A, 302 * S + 1, {asking(300)});
@@ -465,7 +498,7 @@ TEST(failsafe_kept_through_a_restart_of_the_gateway) {
   {
     Gateway g(store);
     Client client(g, A, 0, {asking()});
-    CHECK(client.send(arm(), 1 * S).empty());  // not confirmed until it is kept
+    CHECK(client.changes(arm(), 1 * S).empty());  // not confirmed until it is kept
     // Handed over at once: the gateway may reboot right after, the client gone.
     CHECK(store->saved && store->saved->client_count == 1 && store->saved->clients[0].armed_count == 1 &&
           store->saved->clients[0].armed[0].reg == OFFSET);
@@ -494,7 +527,7 @@ TEST(failsafe_kept_through_a_restart_of_the_gateway) {
 TEST(failsafe_stopping_mid_triggering_keeps_the_entry_armed) {
   auto store = std::make_shared<Store>();
   Gateway g(store);
-  Client(g, A, 0, {asking()}).send(arm(), 1 * S);
+  Client(g, A, 0, {asking()}).changes(arm(), 1 * S);
   written(g, A, 1 * S);
   g.control->tick(901 * S);  // its read is queued
   g.control->shutdown(902 * S);
@@ -555,15 +588,15 @@ TEST(failsafe_granted_only_to_a_client_that_says_who_it_is) {
   Gateway g;
   Client anonymous(g, A, 0, {asking()}, {});
   CHECK(failsafe_option(anonymous.welcome).empty());
-  CHECK(is_answer(anonymous.send(arm(), 1 * S), ArmResult::REFUSED, ArmRefusal::NOT_GRANTED));
+  CHECK(is_answer(anonymous.changes(arm(), 1 * S), ArmResult::REFUSED, ArmRefusal::NOT_GRANTED));
 }
 
 TEST(failsafe_two_clients_entries_of_one_number_are_each_their_own) {
   Gateway g;
   Client thermaestro(g, A, 0, {asking()});
   Client rig(g, B, 0, {asking()}, RIG);
-  thermaestro.send(arm(0), 1 * S);
-  rig.send(arm(0, 47376, 0xFF6A, 0x0096), 2 * S);
+  thermaestro.changes(arm(0), 1 * S);
+  rig.changes(arm(0, 47376, 0xFF6A, 0x0096), 2 * S);
   rig.send(simple(MessageType::DISARM, 0, 30), 3 * S);  // the test tool restores its own
   Pump pump{g, {{OFFSET, SET}, {47376, 0xFF6A}}};
   pump.run(904 * S, 910 * S);
@@ -572,9 +605,9 @@ TEST(failsafe_two_clients_entries_of_one_number_are_each_their_own) {
 
 TEST(failsafe_another_client_talking_doesnt_keep_a_offline_ones_entries_from_firing) {
   Gateway g;
-  Client(g, A, 0, {asking()}).send(arm(0), 1 * S);
+  Client(g, A, 0, {asking()}).changes(arm(0), 1 * S);
   Client rig(g, B, 0, {asking()}, RIG);
-  rig.send(arm(0, 47376, 0xFF6A, 0x0096), 1 * S);
+  rig.changes(arm(0, 47376, 0xFF6A, 0x0096), 1 * S);
   Pump pump{g, {{OFFSET, SET}, {47376, 0xFF6A}}};
   for (uint64_t t = 60; t < 1200; t += 60) {
     rig.send(simple(MessageType::KEEPALIVE), t * S);
@@ -587,7 +620,7 @@ TEST(failsafe_another_client_talking_doesnt_keep_a_offline_ones_entries_from_fir
 TEST(failsafe_a_client_back_from_another_address_is_the_same_client) {
   // A restart of Thermaestro binds another port: its entries are still its own.
   Gateway g;
-  Client(g, A, 0, {asking()}).send(arm(0), 1 * S);
+  Client(g, A, 0, {asking()}).changes(arm(0), 1 * S);
   Pump pump{g, {{OFFSET, SET}}};
   Client back(g, C, 600 * S, {asking()});
   CHECK(test::hex(failsafe_option(back.welcome)) == test::hex({0x84, 0x03, 16, 1, 0}));  // its entry, held for it
@@ -601,7 +634,7 @@ TEST(failsafe_a_client_back_from_another_address_is_the_same_client) {
 
 TEST(failsafe_a_report_goes_to_its_own_client_only) {
   Gateway g;
-  Client(g, A, 0, {asking(300)}).send(arm(0), 1 * S);
+  Client(g, A, 0, {asking(300)}).changes(arm(0), 1 * S);
   Pump pump{g, {{OFFSET, SET}}};
   Client rig(g, B, 0, {asking()}, RIG);
   for (uint64_t t = 60; t < 400; t += 60) {
@@ -637,6 +670,7 @@ TEST(failsafe_entries_kept_through_a_restart_are_only_their_own_clients) {
   a.expected = SET;
   auto frame = write_request(OFFSET, FOUND);
   std::memcpy(a.frame, frame.data(), frame.size());
+  a.wrote = 1;
   store->saved = saved;
   Gateway g(store);
   Client first(g, A, 0, {asking(300)});
@@ -655,7 +689,7 @@ TEST(failsafe_no_failsafe_for_a_client_past_those_held_for) {
   Gateway g;
   for (uint8_t n = 0; n < tgw::Failsafe::MAX_CLIENTS; n++) {
     Client held(g, A, n * S, {asking()}, std::vector<uint8_t>(16, n));
-    held.send(arm(0), n * S + 1);
+    held.changes(arm(0), n * S + 1);
     held.send(simple(MessageType::BYE), n * S + 2);
   }
   Client late(g, A, 10 * S, {asking()}, std::vector<uint8_t>(16, 0xEE));
@@ -669,13 +703,13 @@ TEST(failsafe_an_arm_past_the_clients_held_for_is_refused) {
   Gateway g;
   for (uint8_t n = 0; size_t(n) + 1 < tgw::Failsafe::MAX_CLIENTS; n++) {
     Client held(g, A, n * S, {asking()}, std::vector<uint8_t>(16, n));
-    held.send(arm(0), n * S + 1);
+    held.changes(arm(0), n * S + 1);
     held.send(simple(MessageType::BYE), n * S + 2);
   }
   Client first(g, A, 10 * S, {asking()}, std::vector<uint8_t>(16, 0xE0));
   Client second(g, B, 10 * S, {asking()}, std::vector<uint8_t>(16, 0xE1));
-  CHECK(is_answer(first.send(arm(0), 11 * S), ArmResult::ARMED));
-  CHECK(is_answer(second.send(arm(0), 12 * S), ArmResult::REFUSED, ArmRefusal::NO_ROOM));
+  CHECK(is_answer(first.changes(arm(0), 11 * S), ArmResult::ARMED));
+  CHECK(is_answer(second.changes(arm(0), 12 * S), ArmResult::REFUSED, ArmRefusal::NO_ROOM));
 }
 
 TEST(failsafe_a_client_whose_entry_is_being_triggered_keeps_its_place) {
@@ -690,17 +724,17 @@ TEST(failsafe_a_client_whose_entry_is_being_triggered_keeps_its_place) {
   for (uint8_t n = 0; size_t(n) + 1 < tgw::Failsafe::MAX_CLIENTS; n++) {
     const tgw::Peer P{0x0A0200C0, uint16_t(41000 + n)};
     Client held(g, P, 0, {asking()}, std::vector<uint8_t>(16, n));
-    held.send(arm(0), 1 * S);
+    held.changes(arm(0), 1 * S);
     CHECK(is_answer(written(g, P, 1 * S), ArmResult::ARMED));
     held.send(simple(MessageType::BYE), 1 * S + 1);
   }
-  leaving.send(arm(0), 1 * S);
+  leaving.changes(arm(0), 1 * S);
   CHECK(is_answer(written(g, L, 1 * S), ArmResult::ARMED));
   g.control->tick(302 * S);                          // its read is out
   CHECK(armed_numbers(g, offline).empty());          // being triggered, not armed
   Client waiting(g, W, 303 * S, {asking()}, other);  // known, so granted again
   CHECK(!failsafe_option(waiting.welcome).empty());
-  CHECK(is_answer(waiting.send(arm(0), 303 * S + 1), ArmResult::REFUSED, ArmRefusal::NO_ROOM));
+  CHECK(is_answer(waiting.changes(arm(0), 303 * S + 1), ArmResult::REFUSED, ArmRefusal::NO_ROOM));
   Client late(g, C, 303 * S, {asking()}, std::vector<uint8_t>(16, 0xEE));
   CHECK(failsafe_option(late.welcome).empty());
   g.control->shutdown(304 * S);
@@ -717,8 +751,8 @@ TEST(failsafe_an_arm_is_confirmed_once_it_is_kept) {
   auto store = std::make_shared<Store>();
   Gateway g(store);
   Client client(g, A, 0, {asking()});
-  CHECK(client.send(arm(0), 1 * S).empty());
-  CHECK(client.send(arm(1, 47376, 0xFF6A, 0x0096), 1 * S).empty());
+  CHECK(client.changes(arm(0), 1 * S).empty());
+  CHECK(client.changes(arm(1, 47376, 0xFF6A, 0x0096), 1 * S).empty());
   auto answers = written(g, A, 1 * S + 20000);
   CHECK(answers.size() == 2);
   if (answers.size() == 2) {
@@ -733,7 +767,7 @@ TEST(failsafe_an_arm_that_cant_be_kept_is_refused_and_not_armed) {
   auto store = std::make_shared<Store>();
   Gateway g(store);
   Client client(g, A, 0, {asking()});
-  client.send(arm(0), 1 * S);
+  client.changes(arm(0), 1 * S);
   CHECK(is_answer(written(g, A, 1 * S + 20000, false), ArmResult::REFUSED, ArmRefusal::NOT_STORED));
   CHECK(armed_numbers(g).empty());
   Pump pump{g, {{OFFSET, SET}}};
@@ -743,7 +777,7 @@ TEST(failsafe_an_arm_that_cant_be_kept_is_refused_and_not_armed) {
 
 TEST(failsafe_a_report_nobody_acknowledges_is_dropped_in_time) {
   Gateway g;
-  Client(g, A, 0, {asking(300)}, RIG).send(arm(0), 1 * S);
+  Client(g, A, 0, {asking(300)}, RIG).changes(arm(0), 1 * S);
   Pump pump{g, {{OFFSET, SET}}};
   pump.run(302 * S, 310 * S);
   CHECK((pump.writes == Writes{{OFFSET, FOUND}}));
@@ -767,7 +801,7 @@ TEST(failsafe_a_report_nobody_acknowledges_is_dropped_in_time) {
 TEST(failsafe_a_client_heard_after_the_ticks_time_isnt_offline) {
   Gateway g;
   Client client(g, A, 60 * S, {asking(), lasting()});
-  client.send(arm(), 600 * S + 5000);
+  client.changes(arm(), 600 * S + 5000);
   Pump pump{g, {{OFFSET, SET}}};
   g.control->tick(600 * S);
   pump.cycle(600 * S);
@@ -786,7 +820,7 @@ TEST(failsafe_a_client_holding_nothing_heard_after_the_ticks_time_isnt_forgotten
 
 TEST(failsafe_a_report_kept_after_the_ticks_time_isnt_dropped) {
   Gateway g;
-  Client(g, A, 0, {asking(300)}, RIG).send(arm(0), 1 * S);
+  Client(g, A, 0, {asking(300)}, RIG).changes(arm(0), 1 * S);
   Pump pump{g, {{OFFSET, SET}}};
   pump.run(302 * S, 310 * S);
   CHECK((pump.writes == Writes{{OFFSET, FOUND}}));
@@ -966,7 +1000,7 @@ TEST(late_a_gateway_started_again_takes_nothing_from_before) {
 
 TEST(late_the_counts_and_reports_say_nothing_of_an_entry_being_triggered) {
   Gateway g;
-  Client(g, A, 0, {asking(300)}).send(arm(0), 1 * S);
+  Client(g, A, 0, {asking(300)}).changes(arm(0), 1 * S);
   Pump pump{g, {{OFFSET, SET}}};
   g.control->tick(302 * S);
   Client back(g, B, 303 * S, {asking(300)});
@@ -981,7 +1015,7 @@ TEST(late_the_counts_and_reports_say_nothing_of_an_entry_being_triggered) {
 TEST(late_the_entry_itself_says_whether_it_is_being_triggered) {
   for (bool arms : {false, true}) {
     Gateway g;
-    Client(g, A, 0, {asking(300)}).send(arm(0), 1 * S);
+    Client(g, A, 0, {asking(300)}).changes(arm(0), 1 * S);
     Pump pump{g, {{OFFSET, SET}}};
     g.control->tick(302 * S);
     Client back(g, B, 303 * S, {asking(300)});
@@ -1002,8 +1036,8 @@ TEST(late_the_entry_itself_says_whether_it_is_being_triggered) {
 TEST(late_an_entry_waiting_its_turn_to_trigger_isnt_triggered_once_disarmed) {
   Gateway g;
   Client first(g, A, 0, {asking(300)});
-  first.send(arm(0), 1 * S);
-  first.send(arm(1, 47012, 5, 9), 1 * S);
+  first.changes(arm(0), 1 * S);
+  first.changes(arm(1, 47012, 5, 9), 1 * S);
   Pump pump{g, {{OFFSET, SET}, {47012, 5}}};
   g.control->tick(302 * S);
   Client back(g, B, 303 * S, {asking(300)});
@@ -1036,7 +1070,7 @@ std::vector<size_t> told(const Client &client) {
 // Armed and offline for its time, restored, and reported to the client that is back.
 std::unique_ptr<Client> restored(Gateway &g) {
   Client client(g, A, 0, {asking(300)});
-  client.send(arm(), 1 * S);
+  client.changes(arm(), 1 * S);
   written(g, A, 1 * S);
   Pump pump{g, {{OFFSET, SET}}};
   pump.run(302 * S, 304 * S);
@@ -1054,11 +1088,11 @@ TEST(power_a_disarmed_entry_doesnt_come_back) {
   auto store = std::make_shared<Store>();
   Gateway g(store);
   Client client(g, A, 0, {asking()});
-  client.send(arm(), 1 * S);
+  client.changes(arm(), 1 * S);
   written(g, A, 1 * S);
   auto answers = kept_answer(g, client, simple(MessageType::DISARM, 0, 20), 2 * S);
   if (!is_answer(answers, ArmResult::DISARMED))
-    return;  // then this isn't the defect, and the run says so
+    return;              // then this isn't the defect, and the run says so
   Gateway after(store);  // a person has chosen the very value it was armed for
   Pump pump{after, {{OFFSET, SET}}};
   pump.run(0, 910 * S);
@@ -1070,7 +1104,7 @@ TEST(power_nor_after_the_gateway_was_stopped_or_ten_minutes_passed) {
     auto store = std::make_shared<Store>();
     Gateway g(store);
     Client client(g, A, 0, {asking()});
-    client.send(arm(), 1 * S);
+    client.changes(arm(), 1 * S);
     written(g, A, 1 * S);
     kept_answer(g, client, simple(MessageType::DISARM, 0, 20), 2 * S);
     if (stopped)
@@ -1095,7 +1129,7 @@ TEST(power_a_granted_timeout_is_kept) {
   auto store = std::make_shared<Store>();
   {
     Gateway g(store);
-    Client(g, A, 0, {asking(300)}).send(arm(), 1 * S);
+    Client(g, A, 0, {asking(300)}).changes(arm(), 1 * S);
     written(g, A, 1 * S);
   }
   {
@@ -1114,7 +1148,7 @@ TEST(power_a_disarm_that_cant_be_kept_isnt_confirmed) {
   auto store = std::make_shared<Store>();
   Gateway g(store);
   Client client(g, A, 0, {asking()});
-  client.send(arm(), 1 * S);
+  client.changes(arm(), 1 * S);
   written(g, A, 1 * S);
   auto answers = kept_answer(g, client, simple(MessageType::DISARM, 0, 20), 2 * S, false);
   CHECK(is_answer(answers, ArmResult::REFUSED, ArmRefusal::NOT_STORED));
@@ -1132,7 +1166,7 @@ TEST(power_a_refused_disarm_or_acknowledgment_changes_nothing) {
   auto store = std::make_shared<Store>();
   Gateway g(store);
   Client client(g, A, 0, {asking()});
-  client.send(arm(), 1 * S);
+  client.changes(arm(), 1 * S);
   written(g, A, 1 * S);
   kept_answer(g, client, simple(MessageType::DISARM, 0, 20), 2 * S, false);
   CHECK(armed_numbers(g) == std::set<uint8_t>{0});
@@ -1146,7 +1180,7 @@ TEST(power_a_disarm_of_what_may_only_be_on_the_disk_is_kept_too) {
   auto store = std::make_shared<Store>();
   Gateway g(store);
   Client client(g, A, 0, {asking()});
-  client.send(arm(), 1 * S);  // the store has it, and that it will stay couldn't be made sure of
+  client.changes(arm(), 1 * S);  // the store has it, and that it will stay couldn't be made sure of
   CHECK(is_answer(written(g, A, 1 * S, false), ArmResult::REFUSED, ArmRefusal::NOT_STORED));
   CHECK(client.send(simple(MessageType::DISARM, 0, 20), 2 * S).empty());
   CHECK(is_answer(written(g, A, 2 * S), ArmResult::DISARMED));
@@ -1158,11 +1192,11 @@ TEST(power_several_that_couldnt_be_kept_go_back_newest_first) {
   auto store = std::make_shared<Store>();
   Gateway g(store);
   Client client(g, A, 0, {asking()});
-  client.send(arm(0, OFFSET, 1), 1 * S);
+  client.changes(arm(0, OFFSET, 1), 1 * S);
   written(g, A, 1 * S);
   client.send(simple(MessageType::DISARM, 0, 20), 2 * S);
-  client.send(arm(0, OFFSET, 2), 2 * S);
-  client.send(arm(0, OFFSET, 3), 2 * S);
+  client.changes(arm(0, OFFSET, 2), 2 * S);
+  client.changes(arm(0, OFFSET, 3), 2 * S);
   CHECK(written(g, A, 2 * S, false).size() == 3);
   CHECK(g.failsafe().clients().at(id(THERMAESTRO)).armed.at(0).expected == 1);
 }
@@ -1170,7 +1204,7 @@ TEST(power_several_that_couldnt_be_kept_go_back_newest_first) {
 TEST(power_a_timeout_that_cant_be_kept_isnt_granted) {
   auto store = std::make_shared<Store>();
   Gateway g(store);
-  Client(g, A, 0, {asking(300)}).send(arm(), 1 * S);
+  Client(g, A, 0, {asking(300)}).changes(arm(), 1 * S);
   written(g, A, 1 * S);
   Client longer(g, A, 2 * S, {asking(7200)}, THERMAESTRO, false);
   CHECK(test::hex(failsafe_option(longer.welcome)) == test::hex({0x2C, 0x01, 16, 1, 0}));
@@ -1179,7 +1213,7 @@ TEST(power_a_timeout_that_cant_be_kept_isnt_granted) {
 TEST(power_a_grant_that_waits_isnt_told_by_a_second_hello_either) {
   auto store = std::make_shared<Store>();
   Gateway g(store);
-  Client(g, A, 0, {asking(300)}).send(arm(), 1 * S);
+  Client(g, A, 0, {asking(300)}).changes(arm(), 1 * S);
   written(g, A, 1 * S);
   tgw::Message hello;
   hello.type = MessageType::HELLO;
@@ -1198,7 +1232,7 @@ TEST(power_a_grant_that_waits_isnt_told_by_a_second_hello_either) {
 TEST(power_what_couldnt_be_kept_is_tried_again_soon) {
   auto store = std::make_shared<Store>();
   Gateway g(store);
-  Client(g, A, 0, {asking(300)}).send(arm(), 1 * S);
+  Client(g, A, 0, {asking(300)}).changes(arm(), 1 * S);
   written(g, A, 1 * S);
   auto on_disk = store->saved;
   Pump pump{g, {{OFFSET, SET}}};
@@ -1227,8 +1261,8 @@ TEST(power_which_entry_is_missing_isnt_told) {
       {
         Gateway g(store);
         Client client(g, A, 0, {asking()});
-        client.send(arm(0), 1 * S);
-        client.send(arm(1, 47012), 1 * S);
+        client.changes(arm(0), 1 * S);
+        client.changes(arm(1, 47012), 1 * S);
         written(g, A, 1 * S);
         kept_answer(g, client, simple(MessageType::DISARM, missing, 20), 2 * S);
         g.control->shutdown(3 * S);
@@ -1255,7 +1289,7 @@ TEST(power_it_restores_only_once_the_clients_sessions_are_over) {
   for (bool held_up : {false, true}) {
     Gateway g;
     Client client(g, A, 0, {asking(300), lease(20)});
-    client.send(arm(), 1 * S);
+    client.changes(arm(), 1 * S);
     for (uint64_t t = held_up ? 302 : 2; t <= 302; t++)
       g.control->tick(t * S);
     Pump pump{g, {{OFFSET, SET}}};
@@ -1268,7 +1302,7 @@ TEST(power_it_restores_only_once_the_clients_sessions_are_over) {
 
 TEST(power_a_change_sent_through_it_meanwhile_isnt_written_over) {
   Gateway g;
-  Client(g, A, 0, {asking(300), lease(20)}).send(arm(), 1 * S);
+  Client(g, A, 0, {asking(300), lease(20)}).changes(arm(), 1 * S);
   g.control->tick(302 * S);
   Pump pump{g, {{OFFSET, SET}}};
   Client other(g, B, 303 * S, {}, RIG);
@@ -1281,7 +1315,7 @@ TEST(power_a_change_sent_through_it_meanwhile_isnt_written_over) {
 
 TEST(power_nor_one_sent_by_a_plain_program) {
   Gateway g;
-  Client(g, A, 0, {asking(300), lease(20)}).send(arm(), 1 * S);
+  Client(g, A, 0, {asking(300), lease(20)}).changes(arm(), 1 * S);
   g.control->tick(302 * S);
   Pump pump{g, {{OFFSET, SET}}};
   g.engine.submit_plain(0x20, 0x6B, write_request(OFFSET, 7), 303 * S);
@@ -1293,7 +1327,7 @@ TEST(power_nor_one_sent_by_a_plain_program) {
 TEST(power_nor_one_to_the_register_beside_it_but_one_further_off_is_nothing_to_it) {
   for (int beside : {-1, 1, 2}) {
     Gateway g;
-    Client(g, A, 0, {asking(300), lease(20)}).send(arm(), 1 * S);
+    Client(g, A, 0, {asking(300), lease(20)}).changes(arm(), 1 * S);
     g.control->tick(302 * S);
     Pump pump{g, {{OFFSET, SET}}};
     g.engine.submit_plain(0x20, 0x6B, write_request(OFFSET + beside, 7), 303 * S);
@@ -1316,7 +1350,7 @@ struct Restoring {
   Pump pump{g, {{OFFSET, SET}}};
 
   explicit Restoring(bool triggered = true) {
-    Client(g, A, 0, {asking(300), lease(20)}).send(arm(), 1 * S);
+    Client(g, A, 0, {asking(300), lease(20)}).changes(arm(), 1 * S);
     if (triggered)
       g.control->tick(302 * S);
   }
@@ -1339,8 +1373,8 @@ struct Restoring {
 
   static std::vector<uint8_t> still_set() {
     uint32_t value = SET;
-    return {uint8_t(OFFSET), uint8_t(OFFSET >> 8), uint8_t(value), uint8_t(value >> 8), uint8_t(value >> 16),
-            uint8_t(value >> 24)};
+    return {uint8_t(OFFSET),     uint8_t(OFFSET >> 8), uint8_t(value),
+            uint8_t(value >> 8), uint8_t(value >> 16), uint8_t(value >> 24)};
   }
 
   // The pump takes the read, and answers it only later.
@@ -1398,7 +1432,7 @@ TEST(power_only_the_session_that_asked_is_answered) {
   Gateway g(std::make_shared<Store>());
   Client asked(g, A, 0, {asking()});
   Client other(g, B, 0, {asking()});  // the same client, from elsewhere
-  CHECK(asked.send(arm(), 1 * S).empty());
+  CHECK(asked.changes(arm(), 1 * S).empty());
   auto out = g.control->saved(true, 1 * S);
   CHECK(is_answer(decoded_to(out, A), ArmResult::ARMED));
   CHECK(decoded_to(out, B).empty());
@@ -1465,4 +1499,301 @@ TEST(late_nor_where_the_gateway_was_held_up_meanwhile) {
   Client client(g, A, 15 * S, {tgw::Option::u16(Tag::LEASE_S, 10)});
   auto late = on_its_way(client, write_of());
   CHECK(!carried_out(g, late, 80 * S));
+}
+
+// --- Whose the last write was ----------------------------------------------------------------------
+//
+// The gateway restores only what the last write it passed on has set. The number an entry is armed
+// for, found there without that, may be anyone's.
+
+namespace {
+
+constexpr uint32_t ANOTHER = 3;
+
+// Thermaestro's entry is armed, and its change isn't sent yet.
+struct Last {
+  std::shared_ptr<Store> store = std::make_shared<Store>();
+  Gateway g{store};
+  Client client{g, A, 0, {asking(), lasting()}};
+  Pump pump{g, {{OFFSET, FOUND}}};
+
+  Last() {
+    client.send(arm(), 1 * S);
+    written(g, A, 1 * S);
+  }
+
+  void sends(uint32_t value, uint64_t at_us, uint16_t reg = OFFSET) {
+    client.writes(reg, value, at_us);
+    pump.cycle(at_us);
+  }
+
+  void plain(uint32_t value, uint64_t at_us) {
+    g.engine.submit_plain(0x20, 0x6B, write_request(OFFSET, value), at_us);
+    pump.cycle(at_us);
+  }
+
+  // What the gateway says, once Thermaestro is gone, and what is there then.
+  bool comes_to(TriggeredOutcome outcome, uint32_t value) {
+    return comes_to(g, pump, outcome, value);
+  }
+
+  static bool comes_to(Gateway &g, Pump &pump, TriggeredOutcome outcome, uint32_t value) {
+    pump.run(1000 * S, 1020 * S);
+    pump.run(1900 * S, 1920 * S);
+    auto reports = g.failsafe().reports(id(THERMAESTRO), 1921 * S);
+    return reports.size() == 1 && is_triggered(reports[0], 0, outcome) && pump.registers[OFFSET] == value;
+  }
+
+  // The same, by a gateway that has started with what was kept.
+  static bool after_a_restart(std::shared_ptr<Store> kept, TriggeredOutcome outcome, uint32_t value) {
+    Gateway again(std::move(kept));
+    Pump pump{again, {{OFFSET, SET}}};
+    return comes_to(again, pump, outcome, value);
+  }
+};
+
+}  // namespace
+
+TEST(last_what_its_client_has_set_is_restored) {
+  Last l;
+  l.sends(SET, 2 * S);
+  CHECK(l.comes_to(TriggeredOutcome::RESTORED, FOUND));
+}
+
+TEST(last_a_change_that_was_never_sent_isnt_restored) {
+  Last l;
+  l.pump.registers[OFFSET] = SET;  // someone chose that very number
+  CHECK(l.comes_to(TriggeredOutcome::NO_ANSWER, SET));
+}
+
+TEST(last_nor_what_someone_sets_once_it_has_been_restored) {
+  Last l;
+  l.sends(SET, 2 * S);
+  l.sends(FOUND, 3 * S);
+  l.pump.registers[OFFSET] = SET;
+  CHECK(l.comes_to(TriggeredOutcome::NO_ANSWER, SET));
+}
+
+// The pump had taken the write, and its answer wasn't there yet.
+TEST(last_nor_once_the_gateway_has_restored_it_and_lost_power_before_its_report) {
+  Last l;
+  l.sends(SET, 2 * S);
+  l.pump.silent = true;
+  l.g.control->tick(1000 * S);
+  const QueuedRequest *read = l.g.engine.reply_for(0x20, 0x69, 1000 * S);
+  CHECK(read != nullptr);
+  if (read == nullptr)
+    return;
+  auto data = telegram(0x69, {});
+  size_t len = read->data.size();
+  data.insert(data.end(), read->data.begin(), read->data.end());
+  l.pump.exchange(data, tgw::Exchange::Reply::QUEUED, len, 1000 * S, 1000 * S);
+  l.pump.exchange(telegram(0x6A, {uint8_t(OFFSET), uint8_t(OFFSET >> 8), uint8_t(SET), uint8_t(SET >> 8), 0, 0}),
+                  tgw::Exchange::Reply::NONE, 0, 1000 * S + 1000, 0);
+  l.pump.cycle(1001 * S, {0x6B});
+  CHECK(l.g.failsafe().counts(id(THERMAESTRO)) == std::make_pair(size_t(0), size_t(0)));  // no report yet
+  CHECK(Last::after_a_restart(l.store, TriggeredOutcome::NO_ANSWER, SET));
+}
+
+TEST(last_nor_what_another_program_has_sent) {
+  for (uint32_t value : {SET, ANOTHER}) {
+    for (bool plain : {false, true}) {
+      Last l;
+      l.sends(SET, 2 * S);
+      if (plain) {
+        l.plain(value, 3 * S);
+      } else {
+        Client(l.g, B, 3 * S, {}, RIG).writes(OFFSET, value, 3 * S);
+        l.pump.cycle(3 * S);
+      }
+      l.pump.registers[OFFSET] = SET;
+      CHECK(l.comes_to(TriggeredOutcome::NO_ANSWER, SET));
+    }
+  }
+}
+
+TEST(last_another_session_of_the_same_client_is_the_same) {
+  Last l;
+  Client(l.g, B, 2 * S, {asking()}).writes(OFFSET, SET, 3 * S);
+  l.pump.cycle(3 * S);
+  CHECK(l.comes_to(TriggeredOutcome::RESTORED, FOUND));
+}
+
+TEST(last_it_is_remembered_through_a_loss_of_power) {
+  Last l;
+  l.sends(SET, 2 * S);
+  CHECK(Last::after_a_restart(l.store, TriggeredOutcome::RESTORED, FOUND));
+}
+
+TEST(last_what_the_pump_refused_has_set_nothing) {
+  Last l;
+  l.pump.refuses = true;
+  l.sends(SET, 2 * S);
+  l.pump.refuses = false;
+  l.pump.registers[OFFSET] = SET;
+  CHECK(l.comes_to(TriggeredOutcome::NO_ANSWER, SET));
+}
+
+TEST(last_and_what_was_there_before_it_is_still_its_clients) {
+  for (uint32_t value : {FOUND, ANOTHER}) {
+    Last l;
+    l.sends(SET, 2 * S);
+    l.pump.refuses = true;
+    l.sends(value, 3 * S);
+    l.pump.refuses = false;
+    CHECK(l.comes_to(TriggeredOutcome::RESTORED, FOUND));
+  }
+}
+
+// Two that overlap, by plain programs: which one an answer is for is a guess.
+TEST(last_a_refusal_of_one_of_two_writes_under_way_leaves_it_open_whose_it_is) {
+  Last l;
+  l.sends(SET, 2 * S);
+  l.pump.silent = true;
+  l.plain(ANOTHER, 3 * S);
+  l.plain(ANOTHER + 1, 3 * S);
+  l.pump.silent = false;
+  for (uint64_t n : {1, 2})
+    l.pump.exchange(telegram(0x6C, {0x00}), tgw::Exchange::Reply::NONE, 0, 3 * S + n, 0);
+  l.pump.registers[OFFSET] = SET;
+  CHECK(l.comes_to(TriggeredOutcome::NO_ANSWER, SET));
+}
+
+// Refused, but a plain program's write overlapped it, so that wasn't certain.
+TEST(last_a_change_that_may_have_been_refused_isnt_taken_for_done) {
+  for (uint8_t second : {0, 1}) {
+    Last l;
+    l.pump.silent = true;
+    l.sends(SET, 2 * S);
+    l.plain(ANOTHER, 2 * S);
+    l.pump.silent = false;
+    l.pump.exchange(telegram(0x6C, {0x00}), tgw::Exchange::Reply::NONE, 0, 2 * S + 1, 0);
+    l.pump.exchange(telegram(0x6C, {second}), tgw::Exchange::Reply::NONE, 0, 2 * S + 2, 0);
+    l.pump.registers[OFFSET] = SET;
+    CHECK(l.comes_to(TriggeredOutcome::NO_ANSWER, SET));
+  }
+}
+
+// Both are to be triggered, and the pump is asked of the other one first.
+TEST(last_what_passes_while_an_entry_waits_its_turn_counts) {
+  Gateway g;
+  Client client(g, A, 0, {asking(), lasting()});
+  Pump pump{g, {{47376, SET}}};
+  client.changes(arm(0, 47376), 1 * S);
+  client.changes(arm(1), 1 * S);
+  g.control->tick(1000 * S);
+  g.engine.submit_plain(0x20, 0x6B, write_request(OFFSET, ANOTHER), 1000 * S);
+  pump.cycle(1000 * S, {0x6B});
+  pump.registers[OFFSET] = SET;
+  pump.run(1001 * S, 1020 * S);
+  auto reports = g.failsafe().reports(id(THERMAESTRO), 1021 * S);
+  CHECK(reports.size() == 2 && is_triggered(reports[0], 0, TriggeredOutcome::RESTORED) &&
+        is_triggered(reports[1], 1, TriggeredOutcome::NO_ANSWER));
+  CHECK(pump.registers[OFFSET] == SET);
+}
+
+TEST(last_an_entry_armed_again_for_the_same_number_keeps_what_it_knows) {
+  Last l;
+  l.sends(SET, 2 * S);
+  l.client.send(arm(), 3 * S);
+  l.client.send(arm(0, OFFSET, SET, ANOTHER), 4 * S);
+  written(l.g, A, 4 * S);
+  CHECK(l.comes_to(TriggeredOutcome::RESTORED, ANOTHER));
+}
+
+TEST(last_armed_for_another_number_it_knows_nothing) {
+  Last l;
+  l.sends(SET, 2 * S);
+  l.client.send(arm(0, OFFSET, ANOTHER), 3 * S);
+  written(l.g, A, 3 * S);
+  l.pump.registers[OFFSET] = ANOTHER;
+  CHECK(l.comes_to(TriggeredOutcome::NO_ANSWER, ANOTHER));
+}
+
+TEST(last_of_two_entries_only_the_one_written_last_is_restored) {
+  Last l;
+  l.client.send(arm(1, OFFSET, ANOTHER), 1 * S);
+  written(l.g, A, 1 * S);
+  l.sends(SET, 2 * S);
+  l.sends(ANOTHER, 3 * S);
+  l.pump.run(1000 * S, 1020 * S);
+  auto reports = l.g.failsafe().reports(id(THERMAESTRO), 1021 * S);
+  CHECK(reports.size() == 2 && is_triggered(reports[0], 0, TriggeredOutcome::SKIPPED) &&
+        is_triggered(reports[1], 1, TriggeredOutcome::RESTORED));
+  CHECK(l.pump.registers[OFFSET] == FOUND);
+}
+
+TEST(last_a_write_to_the_register_beside_it_says_nothing_of_it) {
+  Last l;
+  l.sends(SET, 2 * S);
+  l.sends(ANOTHER, 3 * S, OFFSET + 1);
+  l.sends(ANOTHER, 4 * S, OFFSET - 1);
+  CHECK(l.comes_to(TriggeredOutcome::RESTORED, FOUND));
+}
+
+// An ARM that can't be kept brings back the entry before it, with what was learned meanwhile.
+TEST(last_an_entry_that_comes_back_knows_what_passed_meanwhile) {
+  for (bool restored : {false, true}) {
+    Last l;
+    l.sends(SET, 2 * S);
+    written(l.g, A, 2 * S);
+    l.client.send(arm(0, OFFSET, ANOTHER), 3 * S);
+    if (restored)
+      l.sends(FOUND, 3 * S);
+    CHECK(is_answer(written(l.g, A, 3 * S + 10, false), ArmResult::REFUSED, ArmRefusal::NOT_STORED));
+    l.pump.registers[OFFSET] = SET;
+    CHECK(restored ? l.comes_to(TriggeredOutcome::NO_ANSWER, SET) : l.comes_to(TriggeredOutcome::RESTORED, FOUND));
+  }
+}
+
+TEST(last_what_couldnt_be_kept_of_it_is_kept_soon) {
+  Last l;
+  auto before = l.store->saved;
+  l.sends(SET, 2 * S);
+  written(l.g, A, 2 * S, false);
+  l.store->saved = before;
+  l.g.control->tick(2 * S + tgw::Failsafe::SAVE_AGAIN_US);
+  CHECK(Last::after_a_restart(l.store, TriggeredOutcome::RESTORED, FOUND));
+}
+
+// A register no entry is for, or the same again: the flash isn't worn for that.
+TEST(last_nothing_is_kept_for_a_write_that_says_nothing_new) {
+  Last l;
+  l.sends(SET, 2 * S);
+  l.store->saved.reset();
+  l.sends(SET, 3 * S);
+  l.sends(ANOTHER, 4 * S, 47376);
+  CHECK(!l.store->saved);
+}
+
+// A gateway that kept its entries before there was this: it can't know, so it asks.
+TEST(last_what_was_kept_before_doesnt_say_it) {
+  Last l;
+  l.sends(SET, 2 * S);
+  CHECK(l.store->saved && l.store->saved->clients[0].armed[0].wrote == 1);
+  l.store->saved->clients[0].armed[0].wrote = 0;
+  CHECK(Last::after_a_restart(l.store, TriggeredOutcome::NO_ANSWER, SET));
+}
+
+// Its session ends while the pump is being handed its write: whose it was isn't known then, and it
+// isn't taken for another session's that is given the same place in memory.
+TEST(last_a_write_whose_session_ends_as_it_goes_out_is_nobodys) {
+  Last l;
+  l.client.writes(OFFSET, SET, 2 * S);
+  const QueuedRequest *queued = l.g.engine.reply_for(0x20, 0x6B, 2 * S);
+  CHECK(queued != nullptr);
+  if (queued == nullptr)
+    return;
+  auto data = telegram(0x6B, {});
+  size_t len = queued->data.size();
+  data.insert(data.end(), queued->data.begin(), queued->data.end());
+  l.client.send(simple(MessageType::BYE), 2 * S);
+  std::vector<const void *> owners;
+  auto told = l.g.engine.on_write;
+  l.g.engine.on_write = [&](const tgw::Passed &write) {
+    owners.push_back(write.client);
+    told(write);
+  };
+  l.pump.exchange(data, tgw::Exchange::Reply::QUEUED, len, 2 * S, 2 * S);
+  CHECK(owners == std::vector<const void *>{nullptr});
 }

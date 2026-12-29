@@ -25,6 +25,12 @@
 // written over. Each entry triggers once; what came of it is kept until that client
 // acknowledges it.
 //
+// That the register holds the entry's value doesn't say that the client wrote it: it may never
+// have got to send it, or have restored the register since, and someone chosen the same. So each
+// entry remembers whether the last write to its register that passed through the gateway was its
+// client's, of its value. Where it wasn't, the entry is reported as NO_ANSWER, with nothing
+// written: whose the value is, the client has to find out.
+//
 // It is a client of the engine like any other: its reads and writes wait in the same
 // queues, and a write waits for the one in flight. It is sent only within WITHIN_US of the
 // reading it rests on, and only if no other write to the register has passed through the
@@ -46,10 +52,17 @@ struct FailsafeEntry {
   uint16_t reg{0};
   uint32_t expected{0};
   std::vector<uint8_t> frame;
+  // The last write to its register that the gateway passed on, and that wasn't refused, was its
+  // client's, of this value; and the same before the one under way, should that be refused.
+  // What it knows, not what it is: two are equal without them.
+  bool wrote{false};
+  bool wrote_before{false};
 
+  bool same_value(const FailsafeEntry &other) const {
+    return number == other.number && width == other.width && reg == other.reg && expected == other.expected;
+  }
   bool operator==(const FailsafeEntry &other) const {
-    return number == other.number && width == other.width && reg == other.reg && expected == other.expected &&
-           frame == other.frame;
+    return same_value(other) && frame == other.frame;
   }
   bool operator!=(const FailsafeEntry &other) const {
     return !(*this == other);
@@ -79,7 +92,10 @@ struct FailsafeSaved {
     uint16_t reg;
     uint32_t expected;
     uint8_t frame[FRAME_LEN];
+    uint8_t wrote;  // 0 in what was saved before there was one: not known, so not restored
+    uint8_t reserved;
   };
+  static_assert(sizeof(Armed) == 20, "what was saved before is read as it was");
   struct Triggered {
     uint8_t entry;
     uint8_t outcome;
@@ -155,7 +171,10 @@ class Failsafe {
     bool waits;  // it is to be told only once `saved` hands it back
   };
 
-  Failsafe(Engine &engine, uint64_t now_us, FailsafeHooks hooks = {});
+  // The client a request's owner is a session of; nullptr if it has said none.
+  using Whose = std::function<const ClientId *(const void *owner)>;
+
+  Failsafe(Engine &engine, uint64_t now_us, FailsafeHooks hooks = {}, Whose whose = {});
 
   // --- the client ---
 
@@ -210,7 +229,8 @@ class Failsafe {
   void forget_(uint64_t now_us);
   void next_(uint64_t now_us);
   void read_(uint64_t now_us);
-  void passed_(const void *client, uint16_t reg);
+  void passed_(const Passed &write);
+  void remember_(const Passed &write);
   std::optional<Message> once_kept_(Awaiting waiting, uint64_t now_us);
   void request_(uint8_t token, std::vector<uint8_t> frame, Step step, uint64_t ttl_us, uint64_t now_us);
   void done_(const FailsafeOutcome &outcome, uint64_t now_us);
@@ -219,6 +239,7 @@ class Failsafe {
 
   Engine &engine_;
   FailsafeHooks hooks_;
+  Whose whose_;
   std::map<ClientId, Client> clients_;
   std::set<ClientId> firing_;
   std::deque<std::pair<ClientId, FailsafeEntry>> queue_;

@@ -71,9 +71,9 @@ uint16_t clamp_failsafe(uint32_t seconds) {
 
 }  // namespace
 
-Failsafe::Failsafe(Engine &engine, uint64_t now_us, FailsafeHooks hooks)
-    : engine_(engine), hooks_(std::move(hooks)), saved_us_(now_us) {
-  engine_.on_write = [this](const void *client, uint16_t reg) { passed_(client, reg); };
+Failsafe::Failsafe(Engine &engine, uint64_t now_us, FailsafeHooks hooks, Whose whose)
+    : engine_(engine), hooks_(std::move(hooks)), whose_(std::move(whose)), saved_us_(now_us) {
+  engine_.on_write = [this](const Passed &write) { passed_(write); };
   load_(now_us);
 }
 
@@ -158,7 +158,13 @@ std::optional<Message> Failsafe::arm(const ClientId &client, const Message &msg,
   auto found = armed.find(msg.entry);
   if (found != armed.end())
     before = found->second;
-  armed[msg.entry] = FailsafeEntry{msg.entry, msg.width, msg.reg, msg.expected, msg.frame};
+  FailsafeEntry entry{msg.entry, msg.width, msg.reg, msg.expected, msg.frame};
+  if (before && before->same_value(entry)) {
+    // The same value again, in a new session or to restore another: who wrote it stands.
+    entry.wrote = before->wrote;
+    entry.wrote_before = before->wrote_before;
+  }
+  armed[msg.entry] = std::move(entry);
   Message answer = armed_answer_(msg.entry, ArmResult::ARMED, msg.id);
   return once_kept_({Awaiting::What::ARMED, asker, client, answer, before, {}, 0}, now_us);
 }
@@ -410,9 +416,15 @@ void Failsafe::on_message(const Message &message, uint64_t now_us) {
     } else if (*value != (entry.expected & mask(entry.width))) {
       // Someone changed it while the client was offline: theirs stands.
       done_({entry.number, TriggeredOutcome::SKIPPED, entry.reg, *value, 0, 0}, now_us);
+    } else if (disturbed_) {
+      read_(now_us);
+    } else if (!entry.wrote) {
+      log_("fail-safe timeout: " + std::to_string(entry.reg) + " holds the value of entry " +
+           std::to_string(entry.number) + ", which its client wasn't the last to write");
+      done_(no_answer, now_us);
     } else {
       uint64_t since = since_us(now_us, asked_us_);
-      if (disturbed_ || since + 1000 > WITHIN_US)
+      if (since + 1000 > WITHIN_US)
         read_(now_us);
       else
         request_(bus::WRITE_TOKEN_CMD, entry.frame, Step::WRITE, WITHIN_US - since, now_us);
@@ -440,8 +452,8 @@ void Failsafe::next_(uint64_t now_us) {
     auto found = known->second.armed.find(entry.number);
     if (found == known->second.armed.end() || found->second != entry)
       continue;  // disarmed or armed anew since the triggering began: the client knows best
+    current_ = std::make_pair(client, found->second);
     known->second.armed.erase(found);
-    current_ = std::make_pair(client, entry);
     dirty_ = true;
     until_us_ = now_us + TRIGGER_US;
     read_(now_us);
@@ -465,18 +477,57 @@ void Failsafe::read_(uint64_t now_us) {
   request_(bus::READ_TOKEN_CMD, read_request(entry.reg), Step::READ, std::min(left, TRIGGER_US), now_us);
 }
 
-// A write to a register has passed through the gateway, or been answered. If it is another's, to
-// what is being restored, the reading may be from before it: read again. A write carries two
-// registers' worth, so its neighbors count too.
-void Failsafe::passed_(const void *client, uint16_t reg) {
-  if (client == this || !current_ || !pending_)
+// A write has passed through the gateway, or been answered. If it is another's, to what is being
+// restored, the reading may be from before it: read again. A write carries two registers' worth,
+// so its neighbors count too.
+void Failsafe::passed_(const Passed &write) {
+  remember_(write);
+  if (write.client == this || !current_ || !pending_)
     return;
-  int apart = int(reg) - int(current_->second.reg);
+  int apart = int(write.reg) - int(current_->second.reg);
   if (apart < -1 || apart > 1)
     return;
   disturbed_ = true;
   if (pending_->second == Step::WRITE)
     engine_.cancel(this, pending_->first, 0);  // if it waits yet, its fate has it read again
+}
+
+// Whether each entry for its register has its client's write as the last. Handed over to be kept
+// at once: a gateway that lost power before that would know what was so before.
+void Failsafe::remember_(const Passed &write) {
+  const ClientId *whose = write.client != nullptr && write.client != this && whose_ ? whose_(write.client) : nullptr;
+  bool changed = false;
+  auto now = [&](const ClientId &client, FailsafeEntry &entry) {
+    if (entry.reg != write.reg)
+      return;
+    bool before = entry.wrote;
+    switch (write.what) {
+      case Passed::What::TAKEN:
+        entry.wrote_before = entry.wrote;
+        entry.wrote = whose != nullptr && *whose == client && ((write.value ^ entry.expected) & mask(entry.width)) == 0;
+        break;
+      case Passed::What::REFUSED:  // it has set nothing
+        entry.wrote = entry.wrote_before;
+        break;
+      case Passed::What::OVER:
+        entry.wrote_before = false;
+        break;
+    }
+    changed = changed || entry.wrote != before;
+  };
+  for (auto &[client, known] : clients_) {
+    for (auto &[number, entry] : known.armed)
+      now(client, entry);
+  }
+  if (current_)
+    now(current_->first, current_->second);
+  // One that comes back if what waits can't be kept.
+  for (auto &waiting : awaiting_) {
+    if (waiting.entry)
+      now(waiting.client, *waiting.entry);
+  }
+  if (changed)
+    save(write.at_us);
 }
 
 void Failsafe::request_(uint8_t token, std::vector<uint8_t> frame, Step step, uint64_t ttl_us, uint64_t now_us) {
@@ -545,6 +596,7 @@ void Failsafe::save(uint64_t now_us) {
       a.reg = entry.reg;
       a.expected = entry.expected;
       std::memcpy(a.frame, entry.frame.data(), FailsafeSaved::FRAME_LEN);
+      a.wrote = entry.wrote ? 1 : 0;
     }
     for (const auto &[number, outcome] : known.triggered) {
       if (c.triggered_count == FailsafeSaved::ENTRIES)
@@ -580,8 +632,9 @@ void Failsafe::load_(uint64_t now_us) {
     known.heard_us = now_us;
     for (size_t j = 0; j < c.armed_count; j++) {
       const auto &a = c.armed[j];
-      known.armed[a.number] = FailsafeEntry{a.number, a.width, a.reg, a.expected,
-                                            std::vector<uint8_t>(a.frame, a.frame + FailsafeSaved::FRAME_LEN)};
+      known.armed[a.number] = FailsafeEntry{
+          a.number,    a.width, a.reg, a.expected, std::vector<uint8_t>(a.frame, a.frame + FailsafeSaved::FRAME_LEN),
+          a.wrote == 1};
     }
     for (size_t j = 0; j < c.triggered_count; j++) {
       const auto &f = c.triggered[j];

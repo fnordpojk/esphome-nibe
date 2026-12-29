@@ -29,7 +29,14 @@ uint32_t ms_since(uint64_t then_us, uint64_t now_us) {
 Control::Control(Engine &engine, const BusStats &bus, ControlSettings settings)
     : engine_(engine), bus_(bus), settings_(std::move(settings)) {
   if (settings_.has_psk)
-    failsafe_ = std::make_unique<Failsafe>(engine_, settings_.started_us, settings_.failsafe);
+    failsafe_ = std::make_unique<Failsafe>(engine_, settings_.started_us, settings_.failsafe,
+                                           [this](const void *owner) -> const ClientId * {
+                                             for (const auto &[addr, session] : sessions_) {
+                                               if (session.get() == owner)
+                                                 return &session->client;
+                                             }
+                                             return nullptr;
+                                           });
 }
 
 // --- datagrams in -------------------------------------------------------------------------

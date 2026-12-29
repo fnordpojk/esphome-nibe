@@ -15,6 +15,14 @@ uint16_t register_of(const request_data_type &frame) {
   return frame.size() >= 5 ? frame[3] | (frame[4] << 8) : 0;
 }
 
+// What a write writes, as its four bytes have it.
+uint32_t value_of(const request_data_type &frame) {
+  uint32_t value = 0;
+  for (size_t i = 0; i < 4 && 5 + i < frame.size(); i++)
+    value |= uint32_t(frame[5 + i]) << (8 * i);
+  return value;
+}
+
 bool expects_answer(const RequestMeta &meta) {
   return meta.owner != nullptr && (meta.flags & request_flag::EXPECT_ANSWER) != 0;
 }
@@ -158,6 +166,9 @@ void Engine::forget(const void *client) {
     if (taken.meta.owner == client)
       taken.meta.owner = nullptr;
   }
+  // Also what the pump is being handed: another session may be given the same address in memory.
+  if (replying_ && replying_->meta.owner == client)
+    replying_->meta.owner = nullptr;
 }
 
 void Engine::shutdown(uint64_t now_us) {
@@ -214,11 +225,11 @@ std::optional<RequestMeta> Engine::on_exchange(const Exchange &exchange) {
     fate_(sent.meta, stage, now);
     if (stage != Stage::PUMP_NAK) {
       request_key_type key{exchange.address, exchange.command};
-      Taken taken{sent.meta, replying_sent_us_, register_of(sent.data)};
+      Taken taken{sent.meta, replying_sent_us_, register_of(sent.data), value_of(sent.data)};
       if (key == WRITE_KEY) {
         writes_.push_back(taken);
         if (on_write)
-          on_write(taken.meta.owner, taken.reg);
+          on_write({taken.meta.owner, taken.reg, taken.value, Passed::What::TAKEN, now});
       } else if (key == READ_KEY) {
         reads_[taken.reg].push_back(taken);
       }
@@ -250,8 +261,10 @@ std::optional<RequestMeta> Engine::on_exchange(const Exchange &exchange) {
     bool ambiguous = writes_.size() > 1;
     Taken written = writes_.front();
     writes_.pop_front();
+    bool refused = !ambiguous && !exchange.payload.empty() && exchange.payload[0] != 1;
     if (on_write)
-      on_write(written.meta.owner, written.reg);
+      on_write(
+          {written.meta.owner, written.reg, written.value, refused ? Passed::What::REFUSED : Passed::What::OVER, now});
     if (expects_answer(written.meta)) {
       if (ambiguous)
         stats.ambiguous_answers++;
@@ -290,7 +303,7 @@ void Engine::tick(uint64_t now_us) {
     if (overdue_(*it, now_us)) {
       timeout_(*it, now_us);
       if (on_write)
-        on_write(it->meta.owner, it->reg);
+        on_write({it->meta.owner, it->reg, it->value, Passed::What::OVER, now_us});
       it = writes_.erase(it);
     } else {
       ++it;

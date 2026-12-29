@@ -91,6 +91,20 @@ struct EngineStats {
   uint32_t answer_timeouts{0};
 };
 
+// A write to a register, and what became of it.
+struct Passed {
+  enum class What : uint8_t {
+    TAKEN,    // the pump took it, or may have
+    REFUSED,  // it answered that it didn't carry it out
+    OVER,     // it answered, or was given up on, or which write it answered isn't certain
+  };
+  const void *client;  // nullptr: a plain request's
+  uint16_t reg;
+  uint32_t value;
+  What what;
+  uint64_t at_us;
+};
+
 class Engine {
  public:
   static constexpr uint32_t DEFAULT_ANSWER_TIMEOUT_US = 5000000;
@@ -136,15 +150,16 @@ class Engine {
   std::map<request_key_type, size_t> depths() const;
 
   EngineStats stats;
-  // Told of each write to a register, with whose it is (nullptr: a plain request's), as the pump
-  // takes it and again once it is answered or given up on: until then the register may change.
-  std::function<void(const void *, uint16_t)> on_write;
+  // Told of each write as the pump takes it and again once it is answered or given up on: until
+  // then the register may change.
+  std::function<void(const Passed &)> on_write;
 
  private:
   struct Taken {
     RequestMeta meta;
     uint64_t sent_us;
     uint16_t reg;
+    uint32_t value;  // a write's
   };
 
   std::optional<DropReason> invalid_(const request_data_type &frame, const request_key_type &key) const;
