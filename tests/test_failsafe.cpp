@@ -1003,3 +1003,180 @@ TEST(late_an_entry_waiting_its_turn_to_trigger_isnt_triggered_once_disarmed) {
   pump.run(305 * S, 400 * S);
   CHECK((pump.writes == Writes{{OFFSET, FOUND}}));
 }
+
+// --- What was confirmed, after the gateway lost power ------------------------------------------
+
+namespace {
+
+// Its answer, whether it comes at once or only once what it says is kept.
+std::vector<tgw::Message> kept_answer(Gateway &g, Client &client, const tgw::Message &msg, uint64_t now_us,
+                                      bool ok = true) {
+  auto answers = client.send(msg, now_us);
+  auto later = written(g, client.addr, now_us + 10, ok);
+  answers.insert(answers.end(), later.begin(), later.end());
+  return answers;
+}
+
+// All a client is told of its entries as it comes: armed, triggered, and how many reports.
+std::vector<size_t> told(const Client &client) {
+  auto option = failsafe_option(client.welcome);
+  if (option.size() < 5)
+    return {};
+  return {option[3], option[4], client.after_welcome.size()};
+}
+
+// Armed and offline for its time, restored, and reported to the client that is back.
+std::unique_ptr<Client> restored(Gateway &g) {
+  Client client(g, A, 0, {asking(300)});
+  client.send(arm(), 1 * S);
+  written(g, A, 1 * S);
+  Pump pump{g, {{OFFSET, SET}}};
+  pump.run(302 * S, 304 * S);
+  CHECK((pump.writes == Writes{{OFFSET, FOUND}}));
+  return std::make_unique<Client>(g, A, 310 * S, std::vector<tgw::Option>{asking(300)});
+}
+
+tgw::Option lease(uint16_t seconds) {
+  return tgw::Option::u16(Tag::LEASE_S, seconds);
+}
+
+}  // namespace
+
+BROKEN(power_a_disarmed_entry_doesnt_come_back) {
+  auto store = std::make_shared<Store>();
+  Gateway g(store);
+  Client client(g, A, 0, {asking()});
+  client.send(arm(), 1 * S);
+  written(g, A, 1 * S);
+  auto answers = kept_answer(g, client, simple(MessageType::DISARM, 0, 20), 2 * S);
+  if (!is_answer(answers, ArmResult::DISARMED))
+    return;  // then this isn't the defect, and the run says so
+  Gateway after(store);  // a person has chosen the very value it was armed for
+  Pump pump{after, {{OFFSET, SET}}};
+  pump.run(0, 910 * S);
+  CHECK(pump.writes.empty());
+}
+
+TEST(power_nor_after_the_gateway_was_stopped_or_ten_minutes_passed) {
+  for (bool stopped : {true, false}) {
+    auto store = std::make_shared<Store>();
+    Gateway g(store);
+    Client client(g, A, 0, {asking()});
+    client.send(arm(), 1 * S);
+    written(g, A, 1 * S);
+    kept_answer(g, client, simple(MessageType::DISARM, 0, 20), 2 * S);
+    if (stopped)
+      g.control->shutdown(3 * S);
+    else
+      g.control->tick(602 * S);
+    Gateway after(store);
+    CHECK((told(Client(after, A, 0, {asking()})) == std::vector<size_t>{0, 0, 0}));
+  }
+}
+
+BROKEN(power_an_acknowledged_report_doesnt_come_back) {
+  auto store = std::make_shared<Store>();
+  Gateway g(store);
+  auto client = restored(g);
+  kept_answer(g, *client, simple(MessageType::ACK_TRIGGERED, 0, 21), 311 * S);
+  Gateway after(store);
+  CHECK((told(Client(after, A, 0, {asking()})) == std::vector<size_t>{0, 0, 0}));
+}
+
+BROKEN(power_a_granted_timeout_is_kept) {
+  auto store = std::make_shared<Store>();
+  {
+    Gateway g(store);
+    Client(g, A, 0, {asking(300)}).send(arm(), 1 * S);
+    written(g, A, 1 * S);
+  }
+  {
+    Gateway g(store);
+    Client longer(g, A, 0, {asking(7200)});
+    written(g, A, 1 * S);
+  }
+  Gateway after(store);
+  Pump pump{after, {{OFFSET, SET}}};
+  pump.run(0, 1000 * S);
+  CHECK(pump.writes.empty());
+}
+
+BROKEN(power_a_disarm_that_cant_be_kept_isnt_confirmed) {
+  auto store = std::make_shared<Store>();
+  Gateway g(store);
+  Client client(g, A, 0, {asking()});
+  client.send(arm(), 1 * S);
+  written(g, A, 1 * S);
+  auto answers = kept_answer(g, client, simple(MessageType::DISARM, 0, 20), 2 * S, false);
+  CHECK(is_answer(answers, ArmResult::REFUSED, ArmRefusal::NOT_STORED));
+}
+
+BROKEN(power_an_acknowledgment_that_cant_be_kept_isnt_confirmed) {
+  auto store = std::make_shared<Store>();
+  Gateway g(store);
+  auto client = restored(g);
+  auto answers = kept_answer(g, *client, simple(MessageType::ACK_TRIGGERED, 0, 21), 311 * S, false);
+  CHECK(is_answer(answers, ArmResult::REFUSED, ArmRefusal::NOT_STORED));
+}
+
+// --- What a client can tell of its entries -------------------------------------------------------
+
+TEST(power_which_entry_is_missing_isnt_told) {
+  for (bool arms : {false, true}) {
+    std::vector<std::vector<size_t>> heard;
+    for (uint8_t missing : {0, 1}) {
+      auto store = std::make_shared<Store>();
+      {
+        Gateway g(store);
+        Client client(g, A, 0, {asking()});
+        client.send(arm(0), 1 * S);
+        client.send(arm(1, 47012), 1 * S);
+        written(g, A, 1 * S);
+        kept_answer(g, client, simple(MessageType::DISARM, missing, 20), 2 * S);
+        g.control->shutdown(3 * S);
+      }
+      Gateway after(store);
+      Client back(after, A, 0, {asking()});
+      auto now = told(back);
+      for (uint8_t n : {0, 1}) {
+        auto ask = arms ? arm(n, n == 0 ? OFFSET : 47012) : simple(MessageType::DISARM, n, 20);
+        CHECK(is_answer(kept_answer(after, back, ask, 1 * S), arms ? ArmResult::ARMED : ArmResult::DISARMED));
+      }
+      heard.push_back(now);
+    }
+    CHECK(heard[0] == heard[1]);
+    CHECK((heard[0] == std::vector<size_t>{1, 0, 0}));
+  }
+}
+
+// --- When it restores ----------------------------------------------------------------------------
+
+// Given a lease shorter than the timeout: nothing sent before can come in between, neither where
+// the gateway stood still until then.
+TEST(power_it_restores_only_once_the_clients_sessions_are_over) {
+  for (bool held_up : {false, true}) {
+    Gateway g;
+    Client client(g, A, 0, {asking(300), lease(20)});
+    client.send(arm(), 1 * S);
+    for (uint64_t t = held_up ? 302 : 2; t <= 302; t++)
+      g.control->tick(t * S);
+    Pump pump{g, {{OFFSET, SET}}};
+    pump.cycle(303 * S, {0x69});
+    client.send(write_of(7, 10000), 303 * S);
+    pump.cycle(304 * S);
+    CHECK((pump.writes == Writes{{OFFSET, FOUND}}));
+  }
+}
+
+BROKEN(power_a_change_sent_through_it_meanwhile_isnt_written_over) {
+  Gateway g;
+  Client(g, A, 0, {asking(300), lease(20)}).send(arm(), 1 * S);
+  g.control->tick(302 * S);
+  Pump pump{g, {{OFFSET, SET}}};
+  Client other(g, B, 303 * S, {}, RIG);
+  other.send(write_of(7, 10000), 303 * S);
+  pump.cycle(304 * S, {0x69});
+  pump.cycle(305 * S, {0x6B});
+  pump.run(306 * S, 312 * S);
+  CHECK(pump.registers[OFFSET] == 7);
+}

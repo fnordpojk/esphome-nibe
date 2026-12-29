@@ -10,9 +10,13 @@ SOURCES := main.cpp sha256.cpp $(wildcard test_*.cpp) \
 	$(COMPONENT)/TgwProtocol.cpp $(COMPONENT)/TgwCrypto.cpp \
 	$(COMPONENT)/TgwEngine.cpp $(COMPONENT)/TgwControl.cpp $(COMPONENT)/TgwFailsafe.cpp
 
-.PHONY: test clean
+.PHONY: test release clean
 test: build/tests
 	./build/tests
+
+# Fails while there is any known defect.
+release: build/tests
+	./build/tests release
 
 build/vectors.inc: vectors/thermaestro-gw.json gen_vectors.py
 	@mkdir -p build

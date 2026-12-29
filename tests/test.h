@@ -12,6 +12,7 @@ namespace test {
 struct Case {
   const char *name;
   void (*fn)();
+  bool broken;  // a known defect: some check in it fails until it is corrected
 };
 
 std::vector<Case> &cases();
@@ -20,8 +21,8 @@ std::string hex(const std::vector<uint8_t> &data);
 std::vector<uint8_t> unhex(const std::string &text);
 
 struct Register {
-  Register(const char *name, void (*fn)()) {
-    cases().push_back({name, fn});
+  Register(const char *name, void (*fn)(), bool broken = false) {
+    cases().push_back({name, fn, broken});
   }
 };
 
@@ -30,6 +31,12 @@ struct Register {
 #define TEST(name) \
   static void name(); \
   static test::Register register_##name(#name, name); \
+  static void name()
+
+// What ought to hold and doesn't yet. It fails the run once it does: then it is a TEST.
+#define BROKEN(name) \
+  static void name(); \
+  static test::Register register_##name(#name, name, true); \
   static void name()
 
 #define CHECK(cond) \
