@@ -1310,17 +1310,40 @@ TEST(power_nor_one_to_the_register_beside_it_but_one_further_off_is_nothing_to_i
 
 namespace {
 
-// The entry's read is waiting for the pump.
+// The entry's read is waiting for the pump, or is about to (`triggered` false).
 struct Restoring {
   Gateway g;
   Pump pump{g, {{OFFSET, SET}}};
 
-  Restoring() {
+  explicit Restoring(bool triggered = true) {
     Client(g, A, 0, {asking(300), lease(20)}).send(arm(), 1 * S);
-    g.control->tick(302 * S);
+    if (triggered)
+      g.control->tick(302 * S);
   }
 
-  // The pump takes it, and answers only later.
+  // The pump takes what waits for this token, and says nothing of it yet.
+  void takes(uint8_t token, uint64_t at_us) {
+    const QueuedRequest *queued = g.engine.reply_for(0x20, token, at_us);
+    CHECK(queued != nullptr);
+    if (queued == nullptr)
+      return;
+    auto data = telegram(token, {});
+    size_t len = queued->data.size();
+    data.insert(data.end(), queued->data.begin(), queued->data.end());
+    pump.exchange(data, tgw::Exchange::Reply::QUEUED, len, at_us, at_us);
+  }
+
+  void says(uint8_t command, const std::vector<uint8_t> &payload, uint64_t at_us) {
+    pump.exchange(telegram(command, payload), tgw::Exchange::Reply::NONE, 0, at_us, 0);
+  }
+
+  static std::vector<uint8_t> still_set() {
+    uint32_t value = SET;
+    return {uint8_t(OFFSET), uint8_t(OFFSET >> 8), uint8_t(value), uint8_t(value >> 8), uint8_t(value >> 16),
+            uint8_t(value >> 24)};
+  }
+
+  // The pump takes the read, and answers it only later.
   void read(uint64_t taken_us, uint64_t answered_us) {
     const QueuedRequest *queued = g.engine.reply_for(0x20, 0x69, taken_us);
     CHECK(queued != nullptr);
@@ -1337,6 +1360,49 @@ struct Restoring {
 };
 
 }  // namespace
+
+// A write that passed while the pump was being asked: it answers with what it held when it was.
+TEST(power_nor_one_that_passed_while_the_pump_was_being_asked) {
+  Restoring r;
+  Client(r.g, B, 303 * S, {}, RIG).send(write_of(7, 10000), 303 * S);
+  r.takes(0x69, 304 * S);
+  r.takes(0x6B, 304 * S + 100000);
+  r.says(0x6C, {0x01}, 304 * S + 200000);
+  r.pump.registers[OFFSET] = 7;
+  r.says(0x6A, r.still_set(), 304 * S + 300000);
+  r.pump.run(305 * S, 312 * S);
+  CHECK(r.pump.writes.empty());
+}
+
+// Until it is answered, or given up on, it may still be about to change the register.
+TEST(power_nor_one_the_pump_took_before_and_does_only_after) {
+  for (bool answered : {true, false}) {
+    Restoring r(false);
+    Client(r.g, B, 300 * S, {}, RIG).send(write_of(7, 10000), 300 * S);
+    r.takes(0x6B, 300 * S + 500000);
+    r.g.control->tick(302 * S);
+    r.takes(0x69, 303 * S);
+    r.says(0x6A, r.still_set(), 303 * S + 100000);
+    r.pump.registers[OFFSET] = 7;
+    if (answered)
+      r.says(0x6C, {0x01}, 303 * S + 200000);
+    else
+      r.g.control->tick(305 * S + 500000);
+    r.pump.cycle(305 * S + 600000, {0x6B});
+    r.pump.run(306 * S, 320 * S);
+    CHECK(r.pump.writes.empty());
+  }
+}
+
+TEST(power_only_the_session_that_asked_is_answered) {
+  Gateway g(std::make_shared<Store>());
+  Client asked(g, A, 0, {asking()});
+  Client other(g, B, 0, {asking()});  // the same client, from elsewhere
+  CHECK(asked.send(arm(), 1 * S).empty());
+  auto out = g.control->saved(true, 1 * S);
+  CHECK(is_answer(decoded_to(out, A), ArmResult::ARMED));
+  CHECK(decoded_to(out, B).empty());
+}
 
 // Part of what the protocol promises, so not to be made longer in passing.
 TEST(within_is_five_seconds) {
