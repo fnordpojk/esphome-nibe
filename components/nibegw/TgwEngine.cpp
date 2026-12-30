@@ -251,6 +251,8 @@ std::optional<RequestMeta> Engine::on_exchange(const Exchange &exchange) {
       if (!waiting.empty()) {
         Taken read = waiting.front();
         waiting.pop_front();
+        if (on_value)
+          on_value({reg, exchange.payload.data() + 2, exchange.payload.size() - 2, int64_t(read.sent_us), now});
         if (expects_answer(read.meta))
           answer_(read.meta, AnswerStatus::OK, raw, now);
       }
@@ -269,6 +271,13 @@ std::optional<RequestMeta> Engine::on_exchange(const Exchange &exchange) {
       if (ambiguous)
         stats.ambiguous_answers++;
       answer_(written.meta, ambiguous ? AnswerStatus::AMBIGUOUS : AnswerStatus::OK, raw, now);
+    }
+  } else if (exchange.command == bus::PUSHED_CMD && on_value) {
+    const auto &words = exchange.payload;
+    for (size_t i = 0; i + 4 <= words.size(); i += 4) {
+      uint16_t reg = words[i] | (words[i + 1] << 8);
+      if (reg != bus::EMPTY_SLOT)
+        on_value({reg, words.data() + i + 2, 2, int64_t(now) - PUSH_AGE_US, now});
     }
   }
   return replied;

@@ -43,6 +43,8 @@ static constexpr uint8_t START_REPLY = 0xC0;
 static constexpr uint8_t ACK_BYTE = 0x06;
 static constexpr uint8_t NAK_BYTE = 0x15;
 static constexpr uint16_t MODBUS40_ADDR = 0x20;
+static constexpr uint8_t PUSHED_CMD = 0x68;     // the registers chosen in the pump, every other second
+static constexpr uint16_t EMPTY_SLOT = 0xFFFF;  // in one: no register
 static constexpr uint8_t READ_TOKEN_CMD = 0x69;
 static constexpr uint8_t READ_ANSWER_CMD = 0x6A;
 static constexpr uint8_t WRITE_TOKEN_CMD = 0x6B;
@@ -105,8 +107,19 @@ struct Passed {
   uint64_t at_us;
 };
 
+// What the pump says a register holds, in an answer to a read or by itself.
+struct Stated {
+  uint16_t reg;
+  const uint8_t *value;
+  size_t len;
+  int64_t from_us;  // it was so at some time since then; before the start if negative
+  uint64_t at_us;
+};
+
 class Engine {
  public:
+  // How long before it sent it the pump may have looked at a value it pushes: it doesn't say.
+  static constexpr int64_t PUSH_AGE_US = 2000000;
   static constexpr uint32_t DEFAULT_ANSWER_TIMEOUT_US = 5000000;
 
   static constexpr size_t DEFAULT_PROTOCOL_SLOTS = 1;
@@ -153,6 +166,8 @@ class Engine {
   // Told of each write as the pump takes it and again once it is answered or given up on: until
   // then the register may change.
   std::function<void(const Passed &)> on_write;
+  // Told of each value the pump says a register holds, before anyone else is.
+  std::function<void(const Stated &)> on_value;
 
  private:
   struct Taken {

@@ -80,6 +80,7 @@ class NibeGwComponent : public esphome::Component, public esphome::uart::UARTDev
     uint64_t last_loop_us{0};
     uint64_t last_tick_us{0};
     ESPPreferenceObject failsafe_saved;  // what the fail-safe timeout holds for each client, in flash
+    tgw::FailsafeSaved failsafe_handed;  // the latest handed over to be saved there
     bool failsafe_unsynced{false};       // saved, but not yet written to flash
     bool failsafe_taken{true};           // whether the latest was taken to be written
   };

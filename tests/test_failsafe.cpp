@@ -52,6 +52,7 @@ std::vector<uint8_t> nonce() {
 // What the gateway keeps through a reboot: shared by the gateways a test restarts.
 struct Store {
   std::optional<tgw::FailsafeSaved> saved;
+  bool unreadable{false};  // for now
 };
 
 // A gateway: its queues, engine and control port, started at 0.
@@ -62,8 +63,9 @@ struct Gateway {
   std::unique_ptr<tgw::Control> control;
   uint8_t drawn{0};  // added to what is drawn at random: another value, another draw
 
-  explicit Gateway(std::shared_ptr<Store> store = nullptr, bool with_psk = true) {
+  explicit Gateway(std::shared_ptr<Store> store = nullptr, bool with_psk = true, uint64_t started_us = 0) {
     tgw::ControlSettings s;
+    s.started_us = started_us;
     s.boot_id = BOOT;
     s.plain_read_port = 9999;
     s.acknowledged = {0x20};
@@ -78,10 +80,12 @@ struct Gateway {
     }
     if (store) {
       s.failsafe.load = [store](tgw::FailsafeSaved &saved) {
+        if (store->unreadable)
+          return tgw::Loaded::UNREADABLE;
         if (!store->saved)
-          return false;
+          return tgw::Loaded::NOTHING;
         saved = *store->saved;
-        return true;
+        return tgw::Loaded::FOUND;
       };
       s.failsafe.save = [store](const tgw::FailsafeSaved &saved) { store->saved = saved; };
     }
@@ -1201,13 +1205,15 @@ TEST(power_several_that_couldnt_be_kept_go_back_newest_first) {
   CHECK(g.failsafe().clients().at(id(THERMAESTRO)).armed.at(0).expected == 1);
 }
 
+// Nor is the one before confirmed: which of the two the store has isn't known.
 TEST(power_a_timeout_that_cant_be_kept_isnt_granted) {
   auto store = std::make_shared<Store>();
   Gateway g(store);
   Client(g, A, 0, {asking(300)}).changes(arm(), 1 * S);
   written(g, A, 1 * S);
   Client longer(g, A, 2 * S, {asking(7200)}, THERMAESTRO, false);
-  CHECK(test::hex(failsafe_option(longer.welcome)) == test::hex({0x2C, 0x01, 16, 1, 0}));
+  CHECK(failsafe_option(longer.welcome).empty());
+  CHECK(!(opt(longer.welcome, Tag::FEATURES) & tgw::feature::CONFIRMED_IS_STORED));
 }
 
 TEST(power_a_grant_that_waits_isnt_told_by_a_second_hello_either) {
@@ -1226,7 +1232,7 @@ TEST(power_a_grant_that_waits_isnt_told_by_a_second_hello_either) {
   CHECK(g.control->handle(data.data(), data.size(), A, 2 * S).empty());
   auto replies = written(g, A, 2 * S, false);
   CHECK(replies.size() == 1);  // the first session is gone, and gets none
-  CHECK(replies.size() == 1 && failsafe_option(replies[0])[0] == (300 & 0xFF));
+  CHECK(replies.size() == 1 && failsafe_option(replies[0]).empty());
 }
 
 TEST(power_what_couldnt_be_kept_is_tried_again_soon) {
@@ -1801,4 +1807,504 @@ TEST(last_a_write_whose_session_ends_as_it_goes_out_is_nobodys) {
   };
   l.pump.exchange(data, tgw::Exchange::Reply::QUEUED, len, 2 * S, 2 * S);
   CHECK(owners == std::vector<const void *>{nullptr});
+}
+
+// --- What may not be stored isn't confirmed ------------------------------------------------------------
+//
+// A save that failed may have been written all the same, or in the end not; and what can't be read
+// isn't nothing.
+
+namespace {
+
+// What a gateway goes by that starts with this: its timeout, and how many entries and reports. None:
+// it holds nothing for the client.
+std::vector<size_t> goes_by(const std::optional<tgw::FailsafeSaved> &disk) {
+  auto store = std::make_shared<Store>();
+  store->saved = disk;
+  Gateway g(store);
+  auto found = g.failsafe().clients().find(id(THERMAESTRO));
+  if (found == g.failsafe().clients().end() || !found->second.holds())
+    return {};
+  return {size_t(found->second.failsafe_us / S), found->second.armed.size(), found->second.triggered.size()};
+}
+
+int granted(const Client &client) {
+  auto option = failsafe_option(client.welcome);
+  return option.size() < 2 ? -1 : option[0] | (option[1] << 8);
+}
+
+tgw::Message read_of(uint16_t reg = OFFSET) {
+  tgw::Message m;
+  m.type = MessageType::REQUEST;
+  m.id = 60;
+  m.address = 0x20;
+  m.token = 0x69;
+  m.request_flags = tgw::request_flag::EXPECT_ANSWER;
+  m.frame = read_request(reg);
+  return m;
+}
+
+}  // namespace
+
+TEST(stored_a_timeout_that_may_not_be_stored_isnt_confirmed) {
+  for (uint16_t first : {7200, 300}) {
+    uint16_t then = 7500 - first;
+    for (bool is_there : {false, true}) {
+      auto store = std::make_shared<Store>();
+      Gateway g(store);
+      Client(g, A, 0, {asking(first)}).changes(arm(), 1 * S);
+      written(g, A, 1 * S);
+      auto before = store->saved;
+      Client said(g, A, 2 * S, {asking(then)}, THERMAESTRO, false);
+      if (!is_there)
+        store->saved = before;
+      CHECK(granted(said) == -1 || size_t(granted(said)) == goes_by(store->saved)[0]);
+      // Asking for the one before doesn't make it so either.
+      Client same(g, A, 3 * S, {asking(first)}, THERMAESTRO, false);
+      if (!is_there)
+        store->saved = before;
+      CHECK(granted(same) == -1);
+      CHECK(granted(Client(g, A, 4 * S, {asking(first)})) == first);
+      CHECK((goes_by(store->saved) == std::vector<size_t>{first, 1, 0}));
+    }
+  }
+}
+
+TEST(stored_nor_is_how_many_it_has) {
+  auto store = std::make_shared<Store>();
+  Gateway g(store);
+  Client client(g, A, 0, {asking()});
+  client.send(arm(), 1 * S);
+  CHECK(is_answer(written(g, A, 1 * S, false), ArmResult::REFUSED, ArmRefusal::NOT_STORED));
+  CHECK(granted(Client(g, B, 2 * S, {asking()}, THERMAESTRO, false)) == -1);  // 0 here, and 1 there
+  Client again(g, B, 3 * S, {asking()});
+  CHECK((told(again) == std::vector<size_t>{0, 0, 0}));
+  CHECK(goes_by(store->saved).empty());
+}
+
+TEST(stored_a_client_with_no_timeout_confirmed_still_keeps_its_entries_from_triggering) {
+  auto store = std::make_shared<Store>();
+  Gateway g(store);
+  Client(g, A, 0, {asking(300)}).changes(arm(), 1 * S);
+  written(g, A, 1 * S);
+  Client client(g, A, 2 * S, {asking(7200)}, THERMAESTRO, false);
+  CHECK(granted(client) == -1);
+  Pump pump{g, {{OFFSET, SET}}};
+  for (uint64_t t = 3; t < 1000; t += 10) {
+    client.send(simple(MessageType::KEEPALIVE, 0, t), t * S);
+    pump.run(t * S, t * S);
+    written(g, A, t * S, false);
+  }
+  CHECK(pump.writes.empty());
+}
+
+// What it goes by is what was confirmed last, not what couldn't be.
+TEST(stored_the_timeout_before_stands_where_another_couldnt_be) {
+  auto store = std::make_shared<Store>();
+  Gateway g(store);
+  Client(g, A, 0, {asking(300)}).changes(arm(), 1 * S);
+  written(g, A, 1 * S);
+  Client client(g, A, 2 * S, {asking(7200)}, THERMAESTRO, false);
+  Pump pump{g, {{OFFSET, SET}}};
+  pump.run(303 * S, 310 * S);
+  CHECK((pump.writes == Writes{{OFFSET, FOUND}}));
+}
+
+TEST(stored_an_acknowledgment_of_none_waits_too_where_that_isnt_known) {
+  auto store = std::make_shared<Store>();
+  Gateway g(store);
+  Client client(g, A, 0, {asking()});
+  client.send(arm(), 1 * S);
+  written(g, A, 1 * S, false);
+  CHECK(client.send(simple(MessageType::ACK_TRIGGERED, 0, 21), 2 * S).empty());
+  CHECK(is_answer(written(g, A, 2 * S), ArmResult::DISARMED));
+  CHECK(is_answer(client.send(simple(MessageType::ACK_TRIGGERED, 0, 22), 3 * S), ArmResult::DISARMED));
+}
+
+TEST(stored_once_it_is_the_client_is_to_ask_again) {
+  auto store = std::make_shared<Store>();
+  Gateway g(store);
+  Client(g, A, 0, {asking(300)}).changes(arm(), 1 * S);
+  written(g, A, 1 * S);
+  Client client(g, A, 2 * S, {asking(7200)}, THERMAESTRO, false);
+  g.control->tick(3 * S);
+  CHECK(client.send(simple(MessageType::KEEPALIVE, 0, 2), 4 * S).empty());
+  g.control->tick(2 * S + 10 + tgw::Failsafe::SAVE_AGAIN_US);
+  written(g, A, 13 * S);
+  g.control->tick(14 * S);
+  auto replies = client.send(simple(MessageType::KEEPALIVE, 0, 3), 20 * S);
+  CHECK(replies.size() == 1 && replies[0].type == MessageType::ERROR);
+  CHECK(granted(Client(g, A, 21 * S, {asking(7200)})) == 7200);
+}
+
+TEST(stored_a_disarm_isnt_confirmed_where_what_is_stored_couldnt_be_read) {
+  auto store = std::make_shared<Store>();
+  {
+    Gateway g(store);
+    Client(g, A, 0, {asking()}).changes(arm(), 1 * S);
+    written(g, A, 1 * S);
+  }
+  auto before = goes_by(store->saved);
+  CHECK((before == std::vector<size_t>{900, 1, 0}));
+  store->unreadable = true;
+  Gateway g(store);
+  Client client(g, A, 0, {asking()});
+  CHECK(granted(client) == -1);
+  CHECK(!(opt(client.welcome, Tag::FEATURES) & tgw::feature::CONFIRMED_IS_STORED));
+  for (const auto &ask : {simple(MessageType::DISARM, 0, 20), simple(MessageType::ACK_TRIGGERED, 0, 21), arm()}) {
+    auto answers = kept_answer(g, client, ask, 1 * S);
+    CHECK(answers.size() == 1 && answers[0].result == static_cast<uint8_t>(ArmResult::REFUSED));
+  }
+  g.control->tick(5 * S);
+  g.control->shutdown(6 * S);
+  CHECK(goes_by(store->saved) == before);  // nor is it written over
+}
+
+TEST(stored_it_is_read_again_until_it_can_be) {
+  auto store = std::make_shared<Store>();
+  {
+    Gateway g(store);
+    Client(g, A, 0, {asking(300)}).changes(arm(), 1 * S);
+    written(g, A, 1 * S);
+  }
+  store->unreadable = true;
+  Gateway g(store);
+  Client early(g, A, 0, {asking(300)});
+  g.control->tick(5 * S);
+  CHECK(armed_numbers(g).empty());
+  store->unreadable = false;
+  g.control->tick(tgw::Failsafe::SAVE_AGAIN_US);
+  CHECK(armed_numbers(g) == std::set<uint8_t>{0});
+  auto replies = early.send(simple(MessageType::KEEPALIVE, 0, 2), 11 * S);
+  CHECK(replies.size() == 1 && replies[0].type == MessageType::ERROR);
+  CHECK((told(Client(g, A, 12 * S, {asking(300)})) == std::vector<size_t>{1, 0, 0}));
+  Pump pump{g, {{OFFSET, SET}}};
+  pump.run(312 * S, 320 * S);
+  CHECK((pump.writes == Writes{{OFFSET, FOUND}}));
+}
+
+TEST(stored_what_makes_no_sense_is_lost_and_nothing_is_confirmed_before_it_is_written_over) {
+  auto store = std::make_shared<Store>();
+  store->saved.emplace();
+  std::memset(&*store->saved, 0x5A, sizeof(tgw::FailsafeSaved));
+  Gateway g(store);
+  CHECK(granted(Client(g, A, 0, {asking()}, THERMAESTRO, false)) == -1);
+  CHECK((told(Client(g, A, 1 * S, {asking()})) == std::vector<size_t>{0, 0, 0}));
+  CHECK(store->saved && store->saved->magic == tgw::FailsafeSaved::MAGIC);
+}
+
+// Every two things in a row, after an entry was armed: each as it goes well, or as its save fails
+// and is there all the same, or isn't.
+TEST(stored_in_no_order_is_what_was_confirmed_undone) {
+  enum How { WELL, THERE, NOT_THERE };
+  struct Way {
+    int what;
+    How how;
+  };
+  // 0, 1: arms an entry; 2: disarms 0; 3: acknowledges 0; 4, 5: asks for a timeout; 6: it is restored;
+  // 7: ten seconds pass; 8: loses power; 9: and can't read it.
+  std::vector<Way> ways;
+  for (int what = 0; what < 8; what++) {
+    for (How how : {WELL, THERE, NOT_THERE})
+      ways.push_back({what, how});
+  }
+  ways.push_back({8, WELL});
+  ways.push_back({9, WELL});
+  size_t undone = 0, tried = 0;
+  std::string first;  // the first order in which it was
+  for (const auto &one : ways) {
+    for (const auto &two : ways) {
+      for (const auto &three : ways) {
+        auto store = std::make_shared<Store>();
+        auto g = std::make_unique<Gateway>(store);
+        uint64_t now = 0;
+        std::vector<std::optional<tgw::FailsafeSaved>> disks{std::nullopt};
+        int timeout = -1;
+        std::map<uint8_t, bool> armed, reported;
+        std::unique_ptr<Client> client;
+        auto comes = [&](uint16_t seconds, bool ok) {
+          client = std::make_unique<Client>(*g, A, now, std::vector<tgw::Option>{asking(seconds), lasting()},
+                                            THERMAESTRO, ok);
+          timeout = granted(*client);
+        };
+        comes(300, true);
+        for (const auto &way : {Way{0, WELL}, one, two, three}) {
+          now += S;
+          auto before = store->saved;
+          bool ok = way.how == WELL;
+          if (way.what < 4) {
+            uint8_t entry = way.what == 1 ? 1 : 0;
+            auto type = way.what == 2 ? MessageType::DISARM : MessageType::ACK_TRIGGERED;
+            auto answers =
+                kept_answer(*g, *client, way.what < 2 ? arm(entry, OFFSET + entry) : simple(type, 0, 20), now, ok);
+            auto &says = way.what == 3 ? reported : armed;
+            says.erase(entry);
+            if (is_answer(answers, way.what < 2 ? ArmResult::ARMED : ArmResult::DISARMED))
+              says[entry] = way.what < 2;
+          } else if (way.what < 6) {
+            comes(way.what == 4 ? 300 : 7200, ok);
+          } else if (way.what == 6) {
+            now += 7300 * S;
+            Pump(*g, {}).run(now, now + 3 * S);
+            written(*g, A, now + 3 * S, ok);
+            armed.clear();  // they go by themselves then, and it is told so later
+            reported.clear();
+            now += 4 * S;
+          } else if (way.what == 7) {
+            now += tgw::Failsafe::SAVE_AGAIN_US;
+            g->control->tick(now);
+            written(*g, A, now, ok);
+          } else {
+            store->saved = disks.front();  // the oldest it may have
+            before = store->saved;
+            disks = {store->saved};
+            store->unreadable = way.what == 9;
+            g = std::make_unique<Gateway>(store);
+            store->unreadable = false;
+            now = 0;
+            timeout = -1;
+          }
+          if (way.how == NOT_THERE)
+            store->saved = before;
+          if (way.how == WELL && way.what != 9)
+            disks = {store->saved};
+          else
+            disks.push_back(store->saved);
+          for (const auto &disk : disks) {
+            auto there = std::make_shared<Store>();
+            there->saved = disk;
+            Gateway after(there);
+            auto numbers = armed_numbers(after);
+            auto found = after.failsafe().clients().find(id(THERMAESTRO));
+            bool holds = found != after.failsafe().clients().end();
+            for (const auto &[entry, is] : armed)
+              undone += (numbers.count(entry) != 0) != is;
+            for (const auto &[entry, is] : reported)
+              undone += (holds && found->second.triggered.count(entry) != 0) != is;
+            auto by = goes_by(disk);
+            undone += !by.empty() && timeout != -1 && by[0] != size_t(timeout);
+            tried++;
+          }
+          if (undone != 0 && first.empty()) {
+            for (const auto &w : {one, two, three})
+              first += " " + std::to_string(w.what) + "/" + std::to_string(w.how);
+            first += ", at " + std::to_string(way.what) + "/" + std::to_string(way.how);
+          }
+          if (way.what >= 6)
+            comes(300, true);  // it may have to ask again
+          if (way.what >= 6)
+            disks = {store->saved};
+        }
+      }
+    }
+  }
+  CHECK(tried > 10000);
+  CHECK_MSG(undone == 0, first);
+}
+
+// --- What the pump says a register holds ---------------------------------------------------------------
+
+namespace {
+
+struct Seen : Last {
+  void reads(uint64_t at_us, uint16_t reg = OFFSET) {
+    client.send(read_of(reg), at_us);
+    pump.cycle(at_us);
+  }
+
+  void pump_says(uint8_t command, const std::vector<uint8_t> &payload, uint64_t at_us) {
+    pump.exchange(telegram(command, payload), tgw::Exchange::Reply::NONE, 0, at_us, 0);
+  }
+
+  void answers(uint16_t value, uint64_t at_us) {
+    pump_says(0x6A, {uint8_t(OFFSET), uint8_t(OFFSET >> 8), uint8_t(value), uint8_t(value >> 8), 0, 0}, at_us);
+  }
+
+  void pushes(uint16_t value, uint64_t at_us, uint16_t reg = OFFSET) {
+    pump_says(
+        0x68,
+        {0x44, 0x9C, 17, 0, uint8_t(reg), uint8_t(reg >> 8), uint8_t(value), uint8_t(value >> 8), 0xFF, 0xFF, 0, 0},
+        at_us);
+  }
+
+  // The pump accepts the change, and doesn't do it.
+  void not_kept() {
+    sends(SET, 2 * S);
+    pump.registers[OFFSET] = FOUND;
+  }
+};
+
+}  // namespace
+
+TEST(seen_what_was_read_as_another_value_isnt_restored_later) {
+  for (int who : {0, 1, 2}) {
+    Seen s;
+    s.not_kept();
+    if (who == 0) {
+      s.reads(5 * S);
+    } else if (who == 1) {
+      Client(s.g, B, 4 * S, {}, RIG).send(read_of(), 5 * S);
+      s.pump.cycle(5 * S);
+    } else {
+      s.g.engine.submit_plain(0x20, 0x69, read_request(OFFSET), 5 * S);
+      s.pump.cycle(5 * S);
+    }
+    s.pump.registers[OFFSET] = SET;  // at the display
+    CHECK(s.comes_to(TriggeredOutcome::NO_ANSWER, SET));
+  }
+}
+
+TEST(seen_nor_what_the_pump_said_so_by_itself) {
+  Seen s;
+  s.not_kept();
+  s.pushes(FOUND, 10 * S);
+  s.pump.registers[OFFSET] = SET;
+  CHECK(s.comes_to(TriggeredOutcome::NO_ANSWER, SET));
+}
+
+TEST(seen_read_as_its_own_it_is_restored) {
+  Seen s;
+  s.sends(SET, 2 * S);
+  s.reads(5 * S);
+  s.pushes(SET, 9 * S);
+  CHECK(s.comes_to(TriggeredOutcome::RESTORED, FOUND));
+}
+
+TEST(seen_its_own_written_again_after_that_is_restored) {
+  Seen s;
+  s.not_kept();
+  s.reads(5 * S);
+  s.sends(SET, 7 * S);
+  CHECK(s.comes_to(TriggeredOutcome::RESTORED, FOUND));
+}
+
+TEST(seen_what_another_register_holds_says_nothing_of_it) {
+  for (int beside : {-1, 1}) {
+    Seen s;
+    s.sends(SET, 2 * S);
+    s.reads(5 * S, OFFSET + beside);
+    s.pushes(ANOTHER, 9 * S, OFFSET + beside);
+    CHECK(s.comes_to(TriggeredOutcome::RESTORED, FOUND));
+  }
+}
+
+TEST(seen_a_reading_asked_for_before_the_change_was_answered_says_nothing_of_it) {
+  Seen s;
+  s.client.send(read_of(), 2 * S);
+  s.client.writes(OFFSET, SET, 2 * S);
+  s.pump.silent = true;
+  s.pump.cycle(2 * S);
+  s.pump.silent = false;
+  s.pump_says(0x6C, {1}, 3 * S);
+  s.answers(FOUND, 4 * S);
+  s.pump.registers[OFFSET] = SET;
+  CHECK(s.comes_to(TriggeredOutcome::RESTORED, FOUND));
+}
+
+TEST(seen_nor_one_while_its_change_is_under_way) {
+  Seen s;
+  s.pump.silent = true;
+  s.sends(SET, 2 * S);
+  s.reads(3 * S);
+  s.pump.silent = false;
+  s.answers(FOUND, 4 * S);
+  s.pushes(FOUND, 4 * S);
+  s.pump_says(0x6C, {1}, 5 * S);
+  s.pump.registers[OFFSET] = SET;
+  CHECK(s.comes_to(TriggeredOutcome::RESTORED, FOUND));
+}
+
+TEST(seen_nor_what_the_pump_pushes_right_after_it_or_after_the_gateway_started) {
+  Seen s;
+  s.sends(SET, 2 * S);
+  s.pushes(FOUND, 2 * S + 500000);
+  CHECK(s.comes_to(TriggeredOutcome::RESTORED, FOUND));
+  Seen t;
+  t.sends(SET, 2 * S);
+  Gateway again(t.store, true, 50 * S);
+  Pump pump{again, {{OFFSET, SET}}};
+  pump.exchange(telegram(0x68, {uint8_t(OFFSET), uint8_t(OFFSET >> 8), uint8_t(FOUND), uint8_t(FOUND >> 8)}),
+                tgw::Exchange::Reply::NONE, 0, 51 * S, 0);
+  CHECK(Last::comes_to(again, pump, TriggeredOutcome::RESTORED, FOUND));
+}
+
+TEST(seen_nor_an_answer_nobody_waits_for) {
+  Seen s;
+  s.sends(SET, 2 * S);
+  s.answers(FOUND, 9 * S);
+  CHECK(s.comes_to(TriggeredOutcome::RESTORED, FOUND));
+}
+
+TEST(seen_what_was_read_during_a_change_that_is_refused_counts_for_the_one_before) {
+  Seen s;
+  s.not_kept();
+  s.pump.silent = true;
+  s.sends(ANOTHER, 5 * S);
+  s.reads(6 * S);
+  s.pump.silent = false;
+  s.answers(FOUND, 7 * S);
+  s.pump_says(0x6C, {0}, 8 * S);
+  s.pump.registers[OFFSET] = SET;
+  CHECK(s.comes_to(TriggeredOutcome::NO_ANSWER, SET));
+}
+
+// So whoever knows that it was read as another value has a gateway that knows it too.
+TEST(seen_nobody_is_told_of_it_before_it_is_stored) {
+  for (bool ok : {true, false}) {
+    Seen s;
+    s.not_kept();
+    written(s.g, A, 3 * S);
+    s.pump.sent.clear();
+    s.reads(5 * S);
+    // Its request's fate as it was taken, and then nothing until it is stored.
+    for (const auto &m : decoded_to(s.pump.sent, A))
+      CHECK(m.type == MessageType::FATE);
+    auto later = written(s.g, A, 5 * S + 2000, ok);
+    CHECK(later.size() == 1 && later[0].type == MessageType::ANSWER);
+    auto after = s.client.send(simple(MessageType::DISARM, 5, 30), 6 * S);
+    CHECK(after.size() == size_t(ok ? 1 : 0));  // and what follows isn't held up
+    if (ok)
+      CHECK(Last::after_a_restart(s.store, TriggeredOutcome::NO_ANSWER, SET));
+  }
+}
+
+TEST(seen_what_waits_for_it_isnt_lost_as_the_gateway_stops) {
+  Seen s;
+  s.not_kept();
+  written(s.g, A, 3 * S);
+  s.reads(5 * S);
+  auto last = decoded_to(s.g.control->shutdown(6 * S), A);
+  CHECK(last.size() == 1 && last[0].type == MessageType::ANSWER);
+}
+
+TEST(seen_an_entry_that_comes_back_knows_it_too) {
+  Seen s;
+  s.not_kept();
+  written(s.g, A, 2 * S);
+  s.client.send(arm(0, OFFSET, ANOTHER), 3 * S);
+  s.reads(4 * S);
+  written(s.g, A, 5 * S, false);
+  s.pump.registers[OFFSET] = SET;
+  CHECK(s.comes_to(TriggeredOutcome::NO_ANSWER, SET));
+}
+
+// Of one byte: sign-extended or not, a negative one is the same.
+TEST(seen_a_byte_is_the_same_however_the_pump_gives_it) {
+  for (uint16_t given : {0x00FE, 0xFFFE, 0x00FC}) {
+    Gateway g(std::make_shared<Store>());
+    Client client(g, A, 0, {asking(), lasting()});
+    auto one = arm();
+    one.width = 1;
+    CHECK(is_answer(kept_answer(g, client, one, 1 * S), ArmResult::ARMED));
+    Pump pump{g, {{OFFSET, FOUND}}};
+    client.writes(OFFSET, SET, 2 * S);
+    pump.cycle(2 * S);
+    pump.registers[OFFSET] = given;
+    client.send(read_of(), 5 * S);
+    pump.cycle(5 * S);
+    bool its = given != 0x00FC;
+    if (!its)
+      pump.registers[OFFSET] = SET;
+    CHECK(Last::comes_to(g, pump, its ? TriggeredOutcome::RESTORED : TriggeredOutcome::NO_ANSWER, its ? FOUND : SET));
+  }
 }

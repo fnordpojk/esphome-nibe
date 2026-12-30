@@ -97,11 +97,13 @@ class Control {
 
   Control(Engine &engine, const BusStats &bus, ControlSettings settings);
 
+  // What the pump said a register holds is told to nobody until what the fail-safe timeout learned
+  // from it is kept: what goes out meanwhile comes from `saved`, or `shutdown`.
   std::vector<Datagram> handle(const uint8_t *data, size_t len, const Peer &from, uint64_t now_us);
   std::vector<Datagram> on_exchange(const Exchange &exchange);
   std::vector<Datagram> tick(uint64_t now_us);
   // The gateway is stopping: report the queued requests as dropped. The fail-safe timeout keeps
-  // what it hasn't triggered yet, for after the restart.
+  // what it hasn't triggered yet, for after the restart: to be written before these are sent.
   std::vector<Datagram> shutdown(uint64_t now_us);
   // What the fail-safe timeout handed to its `save` hook is written (`ok`), or couldn't be: what
   // waits for it is answered.
@@ -123,7 +125,7 @@ class Control {
  private:
   struct Session {
     Peer addr;
-    uint64_t serial{0};  // no other session has had it, from the same address neither
+    uint64_t serial{0};              // no other session has had it, from the same address neither
     std::optional<Message> welcome;  // its WELCOME, while what it grants isn't kept yet
     uint32_t subscribe{0};
     uint64_t lease_us{0};
@@ -140,7 +142,14 @@ class Control {
     uint8_t failsafe_entries{0};  // the fail-safe timeout's entries granted to it; 0 if it wasn't
     uint16_t failsafe_s{0};       // the fail-safe timeout granted to it
     ClientId client;              // the client it said it is (CLIENT_ID), whose entries it may arm
+    bool failsafe_waits{false};   // it wasn't granted any, as what is kept wasn't known
   };
+
+  std::vector<Datagram> handle_(const uint8_t *data, size_t len, const Peer &from, uint64_t now_us);
+  std::vector<Datagram> on_exchange_(const Exchange &exchange);
+  std::vector<Datagram> tick_(uint64_t now_us);
+  std::vector<Datagram> pass_(std::vector<Datagram> out);
+  static void not_known_(Session &session, Message &welcome);
 
   void hello_(const Decoded &d, const uint8_t *data, size_t len, const Peer &from, uint64_t now_us,
               std::vector<Datagram> &out);
@@ -166,6 +175,7 @@ class Control {
   bool bus_active_{false};
   uint64_t next_serial_{0};
   std::unique_ptr<Failsafe> failsafe_;
+  std::vector<Datagram> held_;  // to go out once what was learned is kept
 };
 
 }  // namespace tgw

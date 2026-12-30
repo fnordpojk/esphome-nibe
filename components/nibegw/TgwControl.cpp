@@ -42,6 +42,26 @@ Control::Control(Engine &engine, const BusStats &bus, ControlSettings settings)
 // --- datagrams in -------------------------------------------------------------------------
 
 std::vector<Datagram> Control::handle(const uint8_t *data, size_t len, const Peer &from, uint64_t now_us) {
+  return pass_(handle_(data, len, from, now_us));
+}
+
+std::vector<Datagram> Control::on_exchange(const Exchange &exchange) {
+  return pass_(on_exchange_(exchange));
+}
+
+std::vector<Datagram> Control::tick(uint64_t now_us) {
+  return pass_(tick_(now_us));
+}
+
+// All of it is held, not only what says it: a session's datagrams are numbered.
+std::vector<Datagram> Control::pass_(std::vector<Datagram> out) {
+  if (!failsafe_ || !failsafe_->learned())
+    return out;
+  held_.insert(held_.end(), std::make_move_iterator(out.begin()), std::make_move_iterator(out.end()));
+  return {};
+}
+
+std::vector<Datagram> Control::handle_(const uint8_t *data, size_t len, const Peer &from, uint64_t now_us) {
   std::vector<Datagram> out;
   auto found = sessions_.find(from);
   Session *session = found == sessions_.end() ? nullptr : found->second.get();
@@ -68,7 +88,7 @@ std::vector<Datagram> Control::handle(const uint8_t *data, size_t len, const Pee
   if (session->has_key && !signature_ok_(*session, d, data, len, now_us, out))
     return out;
   session->expires_us = now_us + session->lease_us;
-  if (session->failsafe_entries && failsafe_)
+  if (!session->client.empty() && failsafe_)
     failsafe_->heard(session->client, now_us);
   switch (msg.type) {
     case MessageType::KEEPALIVE:
@@ -242,11 +262,14 @@ void Control::hello_(const Decoded &d, const uint8_t *data, size_t len, const Pe
     const auto &v = asked_failsafe->value;
     ClientId client(client_id->value.begin(), client_id->value.end());
     auto granted = failsafe_->grant(client, v[0] | (v[1] << 8), v[2], session->serial, now_us);
+    // Also where none is granted: it is there, so what it armed before isn't restored.
+    session->client = client;
+    failsafe_->heard(client, now_us);
     if (granted) {
       session->failsafe_entries = granted->entries;
-      session->client = client;
       waits = granted->waits;
-      failsafe_->heard(client, now_us);
+    } else if (!failsafe_->established()) {
+      not_known_(*session, welcome);
     }
   }
 
@@ -256,6 +279,17 @@ void Control::hello_(const Decoded &d, const uint8_t *data, size_t len, const Pe
     added.welcome = std::move(welcome);
   else
     welcome_(added, std::move(welcome), now_us, out);
+}
+
+// What is kept isn't known, so neither is the timeout its client's entries have, nor how many: it
+// is granted none, and nothing is promised. Its session ends once that is known, so it asks again.
+void Control::not_known_(Session &session, Message &welcome) {
+  session.failsafe_entries = 0;
+  session.failsafe_waits = true;
+  for (auto &option : welcome.options) {
+    if (option.number() == static_cast<uint16_t>(Tag::FEATURES))
+      option = Option::u32(Tag::FEATURES, option.as_uint() & ~uint32_t(feature::CONFIRMED_IS_STORED));
+  }
 }
 
 // With what the fail-safe timeout holds for its client now, and the reports waiting for it.
@@ -287,8 +321,7 @@ std::optional<Message> Control::failsafe_answer_(const Session &session, const M
     answer->result = static_cast<uint8_t>(ArmResult::REFUSED);
     answer->detail = static_cast<uint16_t>(ArmRefusal::NOT_GRANTED);
   } else if (msg.type == MessageType::ARM) {
-    answer =
-        failsafe_->arm(session.client, msg, session.failsafe_entries, session.failsafe_s, session.serial, now_us);
+    answer = failsafe_->arm(session.client, msg, session.failsafe_entries, session.failsafe_s, session.serial, now_us);
   } else if (msg.type == MessageType::DISARM) {
     answer = failsafe_->disarm(session.client, msg.entry, msg.id, session.serial, now_us);
   } else {
@@ -303,6 +336,7 @@ std::vector<Datagram> Control::saved(bool ok, uint64_t now_us) {
   std::vector<Datagram> out;
   if (!failsafe_)
     return out;
+  out.swap(held_);
   for (auto &waiting : failsafe_->saved(ok)) {
     // To the session that asked, if it is still there: a client whose session ended meanwhile
     // asks again in its next, and learns then.
@@ -313,6 +347,8 @@ std::vector<Datagram> Control::saved(bool ok, uint64_t now_us) {
         if (session->welcome) {
           Message welcome = std::move(*session->welcome);
           session->welcome.reset();
+          if (!ok)
+            not_known_(*session, welcome);
           welcome_(*session, std::move(welcome), now_us, out);
         }
         continue;
@@ -326,7 +362,7 @@ std::vector<Datagram> Control::saved(bool ok, uint64_t now_us) {
 
 // --- events out ---------------------------------------------------------------------------
 
-std::vector<Datagram> Control::on_exchange(const Exchange &exchange) {
+std::vector<Datagram> Control::on_exchange_(const Exchange &exchange) {
   std::vector<Datagram> out;
   auto replied = engine_.on_exchange(exchange);
   const void *owner = replied ? replied->owner : nullptr;
@@ -353,14 +389,14 @@ std::vector<Datagram> Control::on_exchange(const Exchange &exchange) {
   return out;
 }
 
-std::vector<Datagram> Control::tick(uint64_t now_us) {
+std::vector<Datagram> Control::tick_(uint64_t now_us) {
   std::vector<Datagram> out;
   engine_.tick(now_us);
   if (failsafe_)
     failsafe_->tick(now_us);
   std::vector<Peer> expired;
   for (const auto &[addr, session] : sessions_) {
-    if (session->expires_us <= now_us)
+    if (session->expires_us <= now_us || (session->failsafe_waits && failsafe_ && failsafe_->established()))
       expired.push_back(addr);
   }
   for (const auto &addr : expired)
@@ -384,6 +420,7 @@ std::vector<Datagram> Control::tick(uint64_t now_us) {
 
 std::vector<Datagram> Control::shutdown(uint64_t now_us) {
   std::vector<Datagram> out;
+  out.swap(held_);
   if (failsafe_)
     failsafe_->stop(now_us);
   engine_.shutdown(now_us);

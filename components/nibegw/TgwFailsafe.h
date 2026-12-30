@@ -29,16 +29,18 @@
 // have got to send it, or have restored the register since, and someone chosen the same. So each
 // entry remembers whether the last write to its register that passed through the gateway was its
 // client's, of its value. Where it wasn't, the entry is reported as NO_ANSWER, with nothing
-// written: whose the value is, the client has to find out.
+// written: whose the value is, the client has to find out. The same where the pump has said since
+// that the register held another value: read by anyone, or pushed.
 //
 // It is a client of the engine like any other: its reads and writes wait in the same
 // queues, and a write waits for the one in flight. It is sent only within WITHIN_US of the
 // reading it rests on, and only if no other write to the register has passed through the
 // gateway since: otherwise the register is read again.
 //
-// There is no I/O here: what is held is handed to `save`, and what is said of an entry, or of
-// another timeout, is said only once the platform says it is kept (`saved`): what is confirmed
-// outlasts a loss of power.
+// There is no I/O here: what is held is handed to `save`, and what is said of an entry, or of a
+// timeout, is said only once the platform is known to keep just that (`saved`, `established`):
+// what is confirmed outlasts a loss of power. A save that failed leaves it unknown what is kept,
+// and so does what can't be read: then nothing is confirmed.
 
 namespace esphome {
 namespace nibegw {
@@ -57,6 +59,8 @@ struct FailsafeEntry {
   // What it knows, not what it is: two are equal without them.
   bool wrote{false};
   bool wrote_before{false};
+  uint8_t under_way{0};  // writes to its register that the pump may have taken, and hasn't answered
+  uint64_t over_us{0};   // when the last was over: what the pump looked at before may be from before it
 
   bool same_value(const FailsafeEntry &other) const {
     return number == other.number && width == other.width && reg == other.reg && expected == other.expected;
@@ -118,8 +122,14 @@ struct FailsafeSaved {
   Client clients[CLIENTS];
 };
 
+enum class Loaded : uint8_t {
+  NOTHING,     // nothing is kept, for certain
+  FOUND,       // what is kept, if in another form
+  UNREADABLE,  // something may be: it is tried again, and not written over
+};
+
 struct FailsafeHooks {
-  std::function<bool(FailsafeSaved &)> load;  // what was saved; false if nothing was
+  std::function<Loaded(FailsafeSaved &)> load;
   // Hands over what is to be kept. Where it is set, the platform calls `Control::saved`
   // once it is written, or couldn't be, and what waits for it is answered only then.
   std::function<void(const FailsafeSaved &)> save;
@@ -131,8 +141,8 @@ class Failsafe {
   static constexpr uint8_t ENTRIES = 16;
   static constexpr size_t MAX_CLIENTS = FailsafeSaved::CLIENTS;  // holding entries or reports at once
   static constexpr uint16_t FAILSAFE_MIN_S = 300, FAILSAFE_DEFAULT_S = 900, FAILSAFE_MAX_S = 7200;
-  static constexpr uint64_t SAVE_EVERY_US = 600000000;  // what nobody waits for, at most this often
-  static constexpr uint64_t SAVE_AGAIN_US = 10000000;   // after it couldn't be
+  static constexpr uint64_t SAVE_EVERY_US = 600000000;                     // what nobody waits for, at most this often
+  static constexpr uint64_t SAVE_AGAIN_US = 10000000;                      // after it couldn't be
   static constexpr uint64_t REPORT_KEPT_US = 30ull * 24 * 3600 * 1000000;  // unacknowledged, then dropped
   // How long an entry is tried, reading again as often as that takes.
   static constexpr uint64_t TRIGGER_US = 60000000;
@@ -178,9 +188,19 @@ class Failsafe {
 
   // --- the client ---
 
+  // What is kept is known to be just what is held here.
+  bool established() const {
+    return !hooks_.save || (!unread_ && !dirty_ && !handed_);
+  }
+  // Something was learned from what the pump said a register holds, and isn't kept yet: nobody is
+  // to be told what it said before that.
+  bool learned() const {
+    return learned_;
+  }
+
   // What is granted to a session of `client`, with the timeout `failsafe_s` then says; nullopt when
-  // the gateway already holds entries for as many other clients as it can. For entries it holds,
-  // another timeout is granted only once it is kept, and else the one before.
+  // the gateway already holds entries for as many other clients as it can, or can't read what it
+  // keeps. Granted only once what is held is known to be kept, and else not at all.
   std::optional<Grant> grant(const ClientId &client, uint32_t asked_s, uint32_t asked_entries, uint64_t asker,
                              uint64_t now_us);
   uint16_t failsafe_s(const ClientId &client) const;
@@ -231,6 +251,8 @@ class Failsafe {
   void read_(uint64_t now_us);
   void passed_(const Passed &write);
   void remember_(const Passed &write);
+  void seen_(const Stated &stated);
+  bool now_known_(const std::function<void(const ClientId &, FailsafeEntry &)> &now);
   std::optional<Message> once_kept_(Awaiting waiting, uint64_t now_us);
   void request_(uint8_t token, std::vector<uint8_t> frame, Step step, uint64_t ttl_us, uint64_t now_us);
   void done_(const FailsafeOutcome &outcome, uint64_t now_us);
@@ -254,6 +276,8 @@ class Failsafe {
   bool dirty_{false};      // what is kept may differ from what is held here
   bool handed_{false};     // handed to `save`, and not said to be written yet
   bool failed_{false};     // the latest save did
+  bool unread_{false};     // what is kept couldn't be read
+  bool learned_{false};
   uint64_t saved_us_;
 };
 

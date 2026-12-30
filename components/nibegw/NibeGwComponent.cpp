@@ -1,5 +1,7 @@
 #include "NibeGwComponent.h"
 
+#include <cstring>
+
 #ifdef USE_NIBEGW_THERMAESTRO
 #include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
@@ -8,6 +10,8 @@
 #endif
 #ifdef USE_ESP32
 #include <esp_heap_caps.h>
+#include <nvs.h>
+#include <cinttypes>
 #endif
 #endif
 
@@ -295,11 +299,12 @@ void NibeGwComponent::on_shutdown() {
   // Queued protocol requests are reported as dropped; the fail-safe timeout keeps what it hasn't
   // triggered yet, an entry under way included, for after the restart.
   if (tgw_ && tgw_->control) {
-    send_thermaestro_(tgw_->control->shutdown(now_us_()));
+    auto last = tgw_->control->shutdown(now_us_());
     if (tgw_->failsafe_unsynced) {
       tgw_->failsafe_unsynced = false;
       global_preferences->sync();
     }
+    send_thermaestro_(last);  // what was learned from the pump is written before anyone is told
   }
 #endif
 }
@@ -315,6 +320,30 @@ uint64_t NibeGwComponent::now_us_() {
   }
   last_micros_ = now;
   return micros_high_ | now;
+}
+
+// The preferences only say that they loaded nothing, not why.
+static tgw::Loaded not_loaded(uint32_t key, tgw::FailsafeSaved &saved) {
+  saved.magic = 0;  // what is found, but not of this form
+#ifdef USE_ESP32
+  nvs_handle_t handle;
+  esp_err_t err = nvs_open("esphome", NVS_READONLY, &handle);
+  size_t len = 0;
+  if (err == ESP_OK) {
+    char name[12];
+    snprintf(name, sizeof(name), "%" PRIu32, key);
+    err = nvs_get_blob(handle, name, nullptr, &len);
+    nvs_close(handle);
+  }
+  if (err == ESP_ERR_NVS_NOT_FOUND) {
+    return tgw::Loaded::NOTHING;
+  }
+  if (err != ESP_OK || len == sizeof(tgw::FailsafeSaved)) {
+    ESP_LOGE("nibegw", "What the fail-safe timeout saved can't be read: %s", esp_err_to_name(err));
+    return tgw::Loaded::UNREADABLE;
+  }
+#endif
+  return tgw::Loaded::FOUND;
 }
 
 void NibeGwComponent::setup_thermaestro_() {
@@ -362,10 +391,13 @@ void NibeGwComponent::setup_thermaestro_() {
     // written. A reboot before a triggering is written triggers the entry
     // again, and its read shows that it is back already. The keys keep the names the entries
     // were first saved under: another name would be another slot, and what is armed would be lost.
-    t.failsafe_saved =global_preferences->make_preference<tgw::FailsafeSaved>(
-        fnv1_hash("nibegw_thermaestro_deadman_clients"), true);
-    s.failsafe.load = [&t](tgw::FailsafeSaved &saved) { return t.failsafe_saved.load(&saved); };
+    uint32_t key = fnv1_hash("nibegw_thermaestro_deadman_clients");
+    t.failsafe_saved = global_preferences->make_preference<tgw::FailsafeSaved>(key, true);
+    s.failsafe.load = [&t, key](tgw::FailsafeSaved &saved) {
+      return t.failsafe_saved.load(&saved) ? tgw::Loaded::FOUND : not_loaded(key, saved);
+    };
     s.failsafe.save = [&t](const tgw::FailsafeSaved &saved) {
+      t.failsafe_handed = saved;
       t.failsafe_taken = t.failsafe_saved.save(&saved);
       t.failsafe_unsynced = true;
     };
@@ -427,7 +459,11 @@ void NibeGwComponent::run_thermaestro_() {
 
   if (t.failsafe_unsynced && !gw_->messageStillOnProgress()) {
     t.failsafe_unsynced = false;
-    bool ok = global_preferences->sync() && t.failsafe_taken;
+    // Read back, too: the preferences are also written every so often without this being told, and
+    // what couldn't be written then is dropped, with nothing left for `sync` to fail at.
+    auto kept = std::make_unique<tgw::FailsafeSaved>();
+    bool ok = global_preferences->sync() && t.failsafe_taken && t.failsafe_saved.load(kept.get()) &&
+              std::memcmp(kept.get(), &t.failsafe_handed, sizeof(tgw::FailsafeSaved)) == 0;
     send_thermaestro_(t.control->saved(ok, now_us_()));
   }
 }
