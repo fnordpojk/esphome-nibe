@@ -19,6 +19,8 @@ const char *outcome_name(TriggeredOutcome outcome) {
       return "SKIPPED";
     case TriggeredOutcome::NO_ANSWER:
       return "NO_ANSWER";
+    case TriggeredOutcome::UNVERIFIED:
+      return "UNVERIFIED";
   }
   return "?";
 }
@@ -72,7 +74,12 @@ uint16_t clamp_failsafe(uint32_t seconds) {
 }  // namespace
 
 Failsafe::Failsafe(Engine &engine, uint64_t now_us, FailsafeHooks hooks, Whose whose)
-    : engine_(engine), hooks_(std::move(hooks)), whose_(std::move(whose)), saved_us_(now_us) {
+    : engine_(engine),
+      hooks_(std::move(hooks)),
+      whose_(std::move(whose)),
+      started_us_(now_us),
+      saved_us_(now_us),
+      read_us_(now_us) {
   engine_.on_write = [this](const Passed &write) { passed_(write); };
   engine_.on_value = [this](const Stated &stated) { seen_(stated); };
   load_(now_us);
@@ -116,7 +123,12 @@ std::pair<size_t, size_t> Failsafe::counts(const ClientId &client) const {
   auto known = clients_.find(client);
   if (known == clients_.end())
     return {0, 0};
-  return {known->second.armed.size(), known->second.triggered.size()};
+  size_t armed = 0, triggered = 0;
+  for (const auto &[number, entry] : known->second.armed)
+    armed += known->second.triggered.count(number) == 0;
+  for (const auto &[number, outcome] : known->second.triggered)
+    triggered += !being_triggered_(client, number);
+  return {armed, triggered};
 }
 
 void Failsafe::heard(const ClientId &client, uint64_t now_us) {
@@ -124,18 +136,25 @@ void Failsafe::heard(const ClientId &client, uint64_t now_us) {
   if (known == clients_.end())
     return;
   known->second.heard_us = now_us;
-  if (firing_.erase(client) != 0) {
-    size_t left = 0;
-    std::deque<std::pair<ClientId, FailsafeEntry>> others;
-    for (auto &queued : queue_) {
-      if (queued.first == client)
-        left++;
-      else
-        others.push_back(std::move(queued));
-    }
-    queue_ = std::move(others);
-    log_("fail-safe timeout: the client is back, " + std::to_string(left) + " entries left armed");
-  }
+  hand_over_(client, known->second, now_us);
+  size_t before = queue_.size();
+  queue_.erase(std::remove_if(queue_.begin(), queue_.end(), [&](const auto &queued) { return queued.first == client; }),
+               queue_.end());
+  if (queue_.size() != before)
+    log_("fail-safe timeout: the client is back, " + std::to_string(before - queue_.size()) + " entries left armed");
+  for (auto &[number, entry] : known->second.armed)
+    entry.tries = 0, entry.next_us = 0;
+}
+
+void Failsafe::hand_over_(const ClientId &client, Client &known, uint64_t now_us) {
+  if (!current_ || !pending_ || current_->first != client || !current_->second.release)
+    return;
+  bool withdrawn = engine_.cancel(this, pending_->first, now_us);
+  if (pending_->second == Step::WRITE && !withdrawn)
+    return;  // the pump has it
+  known.armed[current_->second.number] = current_->second;
+  current_.reset();
+  pending_.reset();
 }
 
 std::optional<Message> Failsafe::arm(const ClientId &client, const Message &msg, uint8_t entries, uint16_t failsafe_s,
@@ -160,11 +179,14 @@ std::optional<Message> Failsafe::arm(const ClientId &client, const Message &msg,
   if (found != armed.end())
     before = found->second;
   FailsafeEntry entry{msg.entry, msg.width, msg.reg, msg.expected, msg.frame};
+  const Option *asked = find_option(msg.options, Tag::RELEASE);
+  bool release = asked != nullptr && asked->as_uint() != 0;
   if (before && before->same_value(entry)) {
     // The same value again, in a new session or to restore another: who wrote it stands.
     entry = *before;
     entry.frame = msg.frame;
   }
+  entry.release = release;
   armed[msg.entry] = std::move(entry);
   Message answer = armed_answer_(msg.entry, ArmResult::ARMED, msg.id);
   return once_kept_({Awaiting::What::ARMED, asker, client, answer, before, {}, 0}, now_us);
@@ -234,13 +256,17 @@ ArmRefusal Failsafe::triggered_refusal_(const ClientId &client, uint8_t entry) c
   auto known = clients_.find(client);
   if (known != clients_.end() && known->second.triggered.count(entry) != 0)
     return ArmRefusal::TRIGGERED;
-  if (current_ && current_->first == client && current_->second.number == entry)
-    return ArmRefusal::TRIGGERED;
-  return ArmRefusal::NONE;
+  return being_triggered_(client, entry) ? ArmRefusal::TRIGGERED : ArmRefusal::NONE;
+}
+
+bool Failsafe::being_triggered_(const ClientId &client, uint8_t entry) const {
+  return current_ && current_->first == client && current_->second.number == entry;
 }
 
 std::optional<Message> Failsafe::ack_triggered(const ClientId &client, uint8_t entry, uint32_t id, uint64_t asker,
                                                uint64_t now_us) {
+  if (being_triggered_(client, entry))
+    return armed_answer_(entry, ArmResult::REFUSED, id, ArmRefusal::TRIGGERED);
   auto known = clients_.find(client);
   std::optional<FailsafeOutcome> before;
   if (known != clients_.end()) {
@@ -250,7 +276,10 @@ std::optional<Message> Failsafe::ack_triggered(const ClientId &client, uint8_t e
       known->second.triggered.erase(found);
     }
   }
-  Message answer = armed_answer_(entry, ArmResult::DISARMED, id);
+  // Whether the entry is armed: a block that wasn't read as released, or one whose report was lost
+  // with the power before it was kept.
+  bool armed = known != clients_.end() && known->second.armed.count(entry) != 0;
+  Message answer = armed_answer_(entry, armed ? ArmResult::ARMED : ArmResult::DISARMED, id);
   if (!before && established())
     return answer;
   return once_kept_({Awaiting::What::ACKNOWLEDGED, asker, client, answer, {}, before, 0}, now_us);
@@ -264,7 +293,6 @@ void Failsafe::stop(uint64_t now_us) {
   }
   current_.reset();
   pending_.reset();
-  firing_.clear();
   queue_.clear();
   save(now_us);
 }
@@ -274,8 +302,10 @@ std::vector<Message> Failsafe::reports(const ClientId &client, uint64_t now_us) 
   auto known = clients_.find(client);
   if (known == clients_.end())
     return out;
-  for (const auto &[entry, outcome] : known->second.triggered)
-    out.push_back(report(outcome, now_us));
+  for (const auto &[entry, outcome] : known->second.triggered) {
+    if (!being_triggered_(client, entry))  // else what comes of it is open
+      out.push_back(report(outcome, now_us));
+  }
   return out;
 }
 
@@ -332,19 +362,30 @@ Message Failsafe::armed_answer_(uint8_t entry, ArmResult result, uint32_t id, Ar
 
 void Failsafe::tick(uint64_t now_us) {
   for (auto &[client, known] : clients_) {
-    if (firing_.count(client) == 0 && !known.armed.empty() && since_us(now_us, known.heard_us) >= known.failsafe_us) {
-      log_("fail-safe timeout: a client offline for " + std::to_string(known.failsafe_us / 1000000) + " s, restoring " +
-           std::to_string(known.armed.size()));
-      firing_.insert(client);
-      for (const auto &[number, entry] : known.armed)
-        queue_.emplace_back(client, entry);
+    if (known.armed.empty() || since_us(now_us, known.heard_us) < known.failsafe_us)
+      continue;
+    size_t due = 0;
+    bool first = false;
+    for (const auto &[number, entry] : known.armed) {
+      bool waits = now_us < entry.next_us;
+      for (const auto &queued : queue_)
+        waits = waits || (queued.first == client && queued.second.number == number);
+      if (waits)
+        continue;
+      // Behind those that wait: each has one attempt, and then it is another's turn.
+      queue_.emplace_back(client, entry);
+      due++;
+      first = first || entry.tries == 0;
     }
+    if (first)
+      log_("fail-safe timeout: a client offline for " + std::to_string(known.failsafe_us / 1000000) + " s, restoring " +
+           std::to_string(due));
   }
   if (!current_)
     next_(now_us);
   forget_(now_us);
   if (unread_) {
-    if (since_us(now_us, saved_us_) >= SAVE_AGAIN_US)
+    if (since_us(now_us, read_us_) >= SAVE_AGAIN_US)
       load_(now_us);
   } else if (dirty_ && since_us(now_us, saved_us_) >= (failed_ ? SAVE_AGAIN_US : SAVE_EVERY_US)) {
     save(now_us);
@@ -356,7 +397,9 @@ void Failsafe::tick(uint64_t now_us) {
 void Failsafe::forget_(uint64_t now_us) {
   for (auto &[client, known] : clients_) {
     for (auto it = known.triggered.begin(); it != known.triggered.end();) {
-      if (since_us(now_us, it->second.stored_us) >= REPORT_KEPT_US) {
+      // That it was written is news as long as it isn't released.
+      bool open = known.armed.count(it->first) != 0 || being_triggered_(client, it->first);
+      if (!open && since_us(now_us, it->second.stored_us) >= REPORT_KEPT_US) {
         log_("fail-safe timeout: entry " + std::to_string(it->first) + "'s report was never acknowledged");
         it = known.triggered.erase(it);
         dirty_ = true;
@@ -367,7 +410,7 @@ void Failsafe::forget_(uint64_t now_us) {
   }
   for (auto it = clients_.begin(); it != clients_.end();) {
     const auto &[client, known] = *it;
-    bool busy = firing_.count(client) != 0 || (current_ && current_->first == client);
+    bool busy = current_ && current_->first == client;
     for (const auto &queued : queue_)
       busy = busy || queued.first == client;
     for (const auto &waiting : awaiting_)
@@ -394,27 +437,27 @@ void Failsafe::on_message(const Message &message, uint64_t now_us) {
                (reason == DropReason::EXPIRED || reason == DropReason::CANCELLED)) {
       read_(now_us);  // it never went out: its reading had grown too old
     } else if (stage == Stage::DROPPED || stage == Stage::PUMP_NAK) {
-      done_(no_answer, now_us);
+      unanswered_(entry, now_us);
     }
     return;
   }
   if (message.type != MessageType::ANSWER)
     return;
   if (message.status != static_cast<uint8_t>(AnswerStatus::OK)) {
-    done_(no_answer, now_us);
+    unanswered_(entry, now_us);
     return;
   }
   Exchange telegram =
       make_exchange(message.frame.data(), message.frame.size(), false, Exchange::Reply::NONE, 0, now_us, 0);
   if (!telegram.parsed) {
-    done_(no_answer, now_us);
+    unanswered_(entry, now_us);
     return;
   }
   const auto &payload = telegram.payload;
   if (step == Step::READ) {
     auto value = value_of(payload, entry.width);
     if (!value || le(payload.data(), 2) != entry.reg) {
-      done_(no_answer, now_us);
+      unanswered_(entry, now_us);
     } else if (*value == restores(entry)) {
       // Already back: a triggering before a restart wrote it, or someone restored it.
       done_({entry.number, TriggeredOutcome::RESTORED, entry.reg, *value, 0, 0}, now_us);
@@ -423,7 +466,7 @@ void Failsafe::on_message(const Message &message, uint64_t now_us) {
       done_({entry.number, TriggeredOutcome::SKIPPED, entry.reg, *value, 0, 0}, now_us);
     } else if (disturbed_) {
       read_(now_us);
-    } else if (!entry.wrote) {
+    } else if (!entry.may_write()) {
       log_("fail-safe timeout: " + std::to_string(entry.reg) + " holds the value of entry " +
            std::to_string(entry.number) + ", which its client wasn't the last to write");
       done_(no_answer, now_us);
@@ -434,6 +477,8 @@ void Failsafe::on_message(const Message &message, uint64_t now_us) {
       else
         request_(bus::WRITE_TOKEN_CMD, entry.frame, Step::WRITE, WITHIN_US - since, now_us);
     }
+  } else if (entry.release) {
+    again_(now_us);  // what came of it, reading it is to say
   } else {
     bool taken = !payload.empty() && payload[0] == 1;
     done_(
@@ -446,11 +491,6 @@ void Failsafe::next_(uint64_t now_us) {
   while (!queue_.empty()) {
     auto [client, entry] = queue_.front();
     queue_.pop_front();
-    bool more = false;
-    for (const auto &queued : queue_)
-      more = more || queued.first == client;
-    if (!more)
-      firing_.erase(client);  // its last entry: once done, it isn't triggering
     auto known = clients_.find(client);
     if (known == clients_.end())
       continue;
@@ -474,7 +514,7 @@ void Failsafe::read_(uint64_t now_us) {
   const FailsafeEntry entry = current_->second;
   uint64_t left = since_us(until_us_, now_us);
   if (left < 1000) {  // a time to live of 0 would be none at all
-    done_({entry.number, TriggeredOutcome::NO_ANSWER, entry.reg, 0, 0, 0}, now_us);
+    unanswered_(entry, now_us);
     return;
   }
   disturbed_ = false;
@@ -486,6 +526,8 @@ void Failsafe::read_(uint64_t now_us) {
 // restored, the reading may be from before it: read again. A write carries two registers' worth,
 // so its neighbors count too.
 void Failsafe::passed_(const Passed &write) {
+  if (write.client == this && write.what == Passed::What::TAKEN)
+    now_written_(write.at_us);
   remember_(write);
   if (write.client == this || !current_ || !pending_)
     return;
@@ -493,47 +535,99 @@ void Failsafe::passed_(const Passed &write) {
   if (apart < -1 || apart > 1)
     return;
   disturbed_ = true;
-  if (pending_->second == Step::WRITE)
-    engine_.cancel(this, pending_->first, 0);  // if it waits yet, its fate has it read again
+  withdraw_();
 }
 
-// Whether each entry for its register has its client's write as the last. Handed over to be kept
-// at once: a gateway that lost power before that would know what was so before.
+// The write of the entry being triggered, if it waits yet: its fate has it read again.
+void Failsafe::withdraw_() {
+  if (pending_ && pending_->second == Step::WRITE)
+    engine_.cancel(this, pending_->first, 0);
+}
+
+// The pump may have taken the release of a block. Until it is read to have come of it, its client is
+// to know that, whatever becomes of the gateway.
+void Failsafe::now_written_(uint64_t now_us) {
+  if (!current_ || !current_->second.release)
+    return;
+  const auto &entry = current_->second;
+  auto known = clients_.find(current_->first);
+  if (known == clients_.end())
+    return;
+  dirty_ = dirty_ || known->second.triggered.count(entry.number) == 0;
+  news_ = news_ || known->second.triggered.count(entry.number) == 0;
+  known->second.triggered[entry.number] =
+      FailsafeOutcome{entry.number, TriggeredOutcome::UNVERIFIED, entry.reg, entry.expected, now_us, now_us};
+}
+
+// Whether each entry for its register has its client's write as the last, and whether that was
+// accepted. Handed over to be kept at once: a gateway that lost power before that would know what was
+// so before.
 void Failsafe::remember_(const Passed &write) {
   const ClientId *whose = write.client != nullptr && write.client != this && whose_ ? whose_(write.client) : nullptr;
+  Meanwhile *since = unread_ ? meanwhile_of_(write.reg) : nullptr;
+  if (since != nullptr) {
+    if (write.what == Passed::What::TAKEN) {
+      since->under_way++;
+    } else {
+      since->under_way -= since->under_way != 0;
+      if (write.what != Passed::What::REFUSED) {
+        since->passed = true;
+        since->over_us = write.at_us;
+      }
+    }
+  }
   bool changed = now_known_([&](const ClientId &client, FailsafeEntry &entry) {
     if (entry.reg != write.reg)
       return;
-    if (write.what != Passed::What::TAKEN) {
-      entry.under_way -= entry.under_way != 0;
-      entry.over_us = write.at_us;
+    if (write.what == Passed::What::TAKEN) {
+      entry.under_way++;
+      entry.wrote_before = entry.wrote;
+      entry.wrote = whose != nullptr && *whose == client && ((write.value ^ entry.expected) & mask(entry.width)) == 0;
+      return;
     }
-    switch (write.what) {
-      case Passed::What::TAKEN:
-        entry.under_way++;
-        entry.wrote_before = entry.wrote;
-        entry.wrote = whose != nullptr && *whose == client && ((write.value ^ entry.expected) & mask(entry.width)) == 0;
-        break;
-      case Passed::What::REFUSED:  // it has set nothing
-        entry.wrote = entry.wrote_before;
-        break;
-      case Passed::What::OVER:
-        entry.wrote_before = false;
-        break;
+    entry.under_way -= entry.under_way != 0;
+    if (write.what == Passed::What::REFUSED) {  // it has set nothing: what was so before is so yet
+      entry.wrote = entry.wrote_before;
+      return;
     }
+    if (write.what == Passed::What::ACCEPTED && entry.release && entry.wrote) {
+      // No other is under way, so it is its client's that the pump accepted.
+      entry.activated = true;
+      entry.activated_us = write.at_us;
+    }
+    entry.wrote_before = false;
+    entry.over_us = write.at_us;
   });
-  if (changed)
+  if (changed || news_)
     save(write.at_us);
+  news_ = false;
 }
 
 // The pump says what a register holds. If that isn't what a client wrote there before, its value
 // is there no more, whatever is found there later. Kept before anyone is told of it (`learned`).
 void Failsafe::seen_(const Stated &stated) {
+  if (unread_ && stated.from_us >= int64_t(started_us_)) {
+    Meanwhile *since = meanwhile_of_(stated.reg);
+    if (since != nullptr) {
+      uint8_t len = std::min<size_t>(stated.len, 4);
+      uint32_t held = le(stated.value, len);
+      if (uint8_t both = std::min(since->size, len))
+        since->differs |= (held ^ since->value) & mask(both);
+      if (len > since->size) {
+        since->value = held;
+        since->size = len;
+      }
+    }
+  }
   bool changed = now_known_([&](const ClientId &client, FailsafeEntry &entry) {
     size_t size = std::min<size_t>(entry.width, stated.len);
-    if (entry.reg != stated.reg || stated.from_us < int64_t(entry.over_us) || size == 0)
+    if (entry.reg != stated.reg || size == 0)
       return;
     if (((le(stated.value, size) ^ entry.expected) & mask(size)) == 0)
+      return;
+    if (stated.from_us >= int64_t(entry.activated_us))
+      entry.activated = false;
+    if (stated.from_us < int64_t(entry.over_us))
       return;
     if (entry.under_way == 0)  // else what is under way may come after it
       entry.wrote = false;
@@ -545,20 +639,56 @@ void Failsafe::seen_(const Stated &stated) {
   learned_ = handed_;
 }
 
-// Tells each entry what was learned; whether that is another than was so for any.
+// Where it is noted what is learned of this register; nullptr if there is no room.
+Meanwhile *Failsafe::meanwhile_of_(uint16_t reg) {
+  auto found = meanwhile_.find(reg);
+  if (found != meanwhile_.end())
+    return &found->second;
+  if (meanwhile_.size() >= MEANWHILE) {
+    missed_ = true;
+    return nullptr;
+  }
+  return &meanwhile_[reg];
+}
+
+// Tells an entry that was read only now what was learned since the start; whether that is news.
+bool Failsafe::caught_up_(FailsafeEntry &entry) const {
+  bool wrote = entry.wrote, activated = entry.activated;
+  auto found = meanwhile_.find(entry.reg);
+  if (found != meanwhile_.end()) {
+    const Meanwhile &since = found->second;
+    uint8_t size = std::min(since.size, entry.width);
+    bool another = size != 0 && (((since.value ^ entry.expected) | since.differs) & mask(size)) != 0;
+    bool its = entry.wrote && !another && !since.passed;
+    entry.under_way = since.under_way;
+    entry.wrote = its && since.under_way == 0;
+    entry.wrote_before = its && since.under_way != 0;
+    entry.activated = entry.activated && !another;
+    entry.over_us = std::max(entry.over_us, since.over_us);
+  } else if (missed_) {
+    entry.wrote = entry.activated = false;
+  }
+  return entry.wrote != wrote || entry.activated != activated;
+}
+
+// Tells each entry what was learned; whether that is another than was so for any. If the one being
+// triggered isn't to be written by that, no write of it that waits yet is sent.
 bool Failsafe::now_known_(const std::function<void(const ClientId &, FailsafeEntry &)> &now) {
   bool changed = false;
   auto tell = [&](const ClientId &client, FailsafeEntry &entry) {
-    bool before = entry.wrote;
+    bool wrote = entry.wrote, activated = entry.activated;
     now(client, entry);
-    changed = changed || entry.wrote != before;
+    changed = changed || entry.wrote != wrote || entry.activated != activated;
   };
   for (auto &[client, known] : clients_) {
     for (auto &[number, entry] : known.armed)
       tell(client, entry);
   }
-  if (current_)
+  if (current_) {
     tell(current_->first, current_->second);
+    if (!current_->second.may_write())
+      withdraw_();
+  }
   // One that comes back if what waits can't be kept.
   for (auto &waiting : awaiting_) {
     if (waiting.entry)
@@ -579,6 +709,34 @@ void Failsafe::request_(uint8_t token, std::vector<uint8_t> frame, Step step, ui
   request.ttl_ms = ttl_us / 1000;
   request.frame = std::move(frame);
   engine_.submit(this, request, now_us);
+}
+
+void Failsafe::unanswered_(const FailsafeEntry &entry, uint64_t now_us) {
+  if (entry.release)
+    again_(now_us);
+  else
+    done_({entry.number, TriggeredOutcome::NO_ANSWER, entry.reg, 0, 0, 0}, now_us);
+}
+
+// This attempt to release a block is over, and what came of it isn't known. It is armed as before;
+// the next is due in a while, if its client isn't heard until then.
+void Failsafe::again_(uint64_t now_us) {
+  if (!current_)
+    return;
+  auto [client, entry] = *current_;
+  uint64_t wait = std::min(RELEASE_AGAIN_US << std::min<uint8_t>(entry.tries, 16), RELEASE_AGAIN_MOST_US);
+  entry.next_us = now_us + wait;
+  entry.tries += entry.tries != 0xFF;
+  auto known = clients_.find(client);
+  if (known != clients_.end()) {
+    known->second.armed[entry.number] = entry;
+    auto told = known->second.triggered.find(entry.number);
+    if (told != known->second.triggered.end())
+      just_triggered_.emplace_back(client, told->second);
+  }
+  current_.reset();
+  pending_.reset();
+  next_(now_us);
 }
 
 void Failsafe::done_(const FailsafeOutcome &outcome, uint64_t now_us) {
@@ -638,6 +796,7 @@ void Failsafe::save(uint64_t now_us) {
       a.expected = entry.expected;
       std::memcpy(a.frame, entry.frame.data(), FailsafeSaved::FRAME_LEN);
       a.wrote = entry.wrote ? 1 : 0;
+      a.block = (entry.release ? a.RELEASES : 0) | (entry.activated ? a.ACTIVATED : 0);
     }
     for (const auto &[number, outcome] : known.triggered) {
       if (c.triggered_count == FailsafeSaved::ENTRIES)
@@ -655,35 +814,52 @@ void Failsafe::save(uint64_t now_us) {
 
 void Failsafe::load_(uint64_t now_us) {
   FailsafeSaved saved{};
-  saved_us_ = now_us;
+  read_us_ = saved_us_ = now_us;
   Loaded loaded = hooks_.load ? hooks_.load(saved) : Loaded::NOTHING;
   unread_ = loaded == Loaded::UNREADABLE;
   if (unread_)
     log_("fail-safe timeout: what was saved can't be read for now");
-  if (loaded != Loaded::FOUND)
+  if (unread_)
     return;
+  bool news = false;
+  if (loaded == Loaded::FOUND)
+    news = take_(saved, now_us);
+  meanwhile_.clear();
+  missed_ = false;
+  if (news)
+    save(now_us);
+}
+
+// What was kept, and what each entry of it is to know of since the start; whether that is news.
+bool Failsafe::take_(const FailsafeSaved &saved, uint64_t now_us) {
   // One in another form is lost: nothing is confirmed until it is written over.
   dirty_ = failed_ = true;
   if (saved.magic != FailsafeSaved::MAGIC || saved.client_count > FailsafeSaved::CLIENTS) {
     log_("fail-safe timeout: what was saved is in another form, so lost");
-    return;
+    return false;
   }
+  bool news = false;
   clients_.clear();
   for (size_t i = 0; i < saved.client_count; i++) {
     const auto &c = saved.clients[i];
     if (c.armed_count > FailsafeSaved::ENTRIES || c.triggered_count > FailsafeSaved::ENTRIES) {
       log_("fail-safe timeout: what was saved is in another form, so lost");
       clients_.clear();
-      return;
+      return false;
     }
     Client known;
     known.failsafe_us = uint64_t(clamp_failsafe(c.failsafe_s)) * 1000000;
     known.heard_us = now_us;
     for (size_t j = 0; j < c.armed_count; j++) {
       const auto &a = c.armed[j];
-      known.armed[a.number] = FailsafeEntry{
-          a.number,     a.width, a.reg, a.expected, std::vector<uint8_t>(a.frame, a.frame + FailsafeSaved::FRAME_LEN),
-          a.wrote == 1, false,   0,     now_us};
+      FailsafeEntry entry{a.number, a.width, a.reg, a.expected,
+                          std::vector<uint8_t>(a.frame, a.frame + FailsafeSaved::FRAME_LEN)};
+      entry.wrote = a.wrote == 1;
+      entry.release = (a.block & a.RELEASES) != 0;
+      entry.activated = (a.block & a.ACTIVATED) != 0;
+      entry.over_us = entry.activated_us = started_us_;
+      news = caught_up_(entry) || news;
+      known.armed[a.number] = std::move(entry);
     }
     for (size_t j = 0; j < c.triggered_count; j++) {
       const auto &f = c.triggered[j];
@@ -699,6 +875,7 @@ void Failsafe::load_(uint64_t now_us) {
     armed += known.armed.size();
   log_("fail-safe timeout: " + std::to_string(armed) + " entries armed for " + std::to_string(clients_.size()) +
        " clients from what was saved");
+  return news;
 }
 
 void Failsafe::log_(const std::string &text) const {

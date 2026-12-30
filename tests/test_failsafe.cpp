@@ -5,6 +5,7 @@
 #include "test.h"
 #include "../components/nibegw/TgwControl.h"
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -260,6 +261,7 @@ struct Pump {
   std::vector<tgw::Datagram> sent;  // what the gateway sent the clients meanwhile
   bool refuses{false};              // it says no to a write, and doesn't do it
   bool silent{false};               // it takes a request, and doesn't answer it
+  std::optional<uint16_t> deaf;     // nor ever one for this register
 
   Pump(Gateway &gateway, std::map<uint16_t, uint32_t> values) : g(gateway), registers(std::move(values)) {}
 
@@ -285,6 +287,8 @@ struct Pump {
       if (!reply || silent)
         continue;
       uint16_t reg = (*reply)[3] | ((*reply)[4] << 8);
+      if (deaf == reg)
+        continue;
       std::vector<uint8_t> answer;
       if (token == 0x69) {
         uint32_t value = registers.count(reg) ? registers[reg] : 0;
@@ -2307,4 +2311,719 @@ TEST(seen_a_byte_is_the_same_however_the_pump_gives_it) {
       pump.registers[OFFSET] = SET;
     CHECK(Last::comes_to(g, pump, its ? TriggeredOutcome::RESTORED : TriggeredOutcome::NO_ANSWER, its ? FOUND : SET));
   }
+}
+
+// --- What is learned while a restoration waits -------------------------------------------------------
+//
+// It rests on what is known until the pump is handed its write: whatever ends that ends it too.
+
+namespace {
+
+// It was read as the client left it, and the write waits for the pump to ask for it.
+struct Waiting : Restoring {
+  static constexpr uint64_t AT = 303 * S;
+  Client other{g, B, 302 * S, {lasting()}, RIG};
+
+  explicit Waiting(bool queued = true) {
+    if (!queued)
+      return;
+    pump.cycle(AT, {0x69});
+    CHECK((g.engine.depths()[{0x20, 0x6B}] == 1));
+  }
+
+  void pushes(uint32_t value, uint64_t at_us, uint16_t reg = OFFSET) {
+    says(0x68, {0x44, 0x9C, 17, 0, uint8_t(reg), uint8_t(reg >> 8), uint8_t(value), uint8_t(value >> 8)}, at_us);
+  }
+
+  // The pump says what the register holds: by itself, or asked by another, or by a plain program.
+  void states(int route, uint64_t at_us) {
+    if (route == 0) {
+      pushes(pump.registers[OFFSET], at_us);
+      return;
+    }
+    if (route == 1)
+      other.send(read_of(), at_us);
+    else
+      g.engine.submit_plain(0x20, 0x69, read_request(OFFSET), at_us);
+    pump.cycle(at_us, {0x69});
+  }
+
+  bool came_to(TriggeredOutcome outcome, uint32_t read) {
+    auto reports = g.failsafe().reports(id(THERMAESTRO), 400 * S);
+    return reports.size() == 1 && is_triggered(reports[0], 0, outcome) && reports[0].read == read;
+  }
+};
+
+}  // namespace
+
+TEST(withdrawn_once_the_pump_says_another_value) {
+  for (int route : {0, 1, 2}) {
+    for (uint64_t wait : {uint64_t(1), uint64_t(100000), 4 * S}) {
+      Waiting w;
+      w.pump.registers[OFFSET] = ANOTHER;
+      w.states(route, w.AT + wait);
+      w.pump.cycle(w.AT + wait + 1001, {0x6B});
+      CHECK(w.pump.writes.empty());
+      w.pump.run(w.AT + 5 * S, w.AT + 70 * S);
+      CHECK(w.pump.writes.empty() && w.pump.registers[OFFSET] == ANOTHER);
+      CHECK(w.came_to(TriggeredOutcome::SKIPPED, ANOTHER));
+    }
+  }
+}
+
+TEST(withdrawn_also_where_the_clients_number_is_there_again_by_then) {
+  for (int route : {0, 1, 2}) {
+    Waiting w;
+    w.pump.registers[OFFSET] = ANOTHER;
+    w.states(route, w.AT + S);
+    w.pump.registers[OFFSET] = SET;
+    w.pump.run(w.AT + 2 * S, w.AT + 70 * S);
+    CHECK(w.pump.writes.empty());
+    CHECK(w.came_to(TriggeredOutcome::NO_ANSWER, 0));
+  }
+}
+
+TEST(withdrawn_nor_is_it_sent_where_that_was_said_while_it_was_being_read) {
+  Waiting w(false);
+  w.takes(0x69, w.AT);
+  w.pump.registers[OFFSET] = ANOTHER;
+  w.states(0, w.AT + 100000);
+  w.says(0x6A, w.still_set(), w.AT + 200000);
+  w.pump.registers[OFFSET] = SET;
+  w.pump.run(w.AT + S, w.AT + 70 * S);
+  CHECK(w.pump.writes.empty());
+}
+
+TEST(withdrawn_isnt_what_the_pump_agrees_with) {
+  for (int route : {0, 1, 2}) {
+    Waiting w;
+    w.states(route, w.AT + S);
+    w.pump.cycle(w.AT + 2 * S, {0x6B});
+    CHECK((w.pump.writes == Writes{{OFFSET, FOUND}}));
+  }
+  Waiting w;
+  w.pushes(ANOTHER, w.AT + S, OFFSET + 1);  // nor what it says of the one beside it
+  w.pump.cycle(w.AT + 2 * S, {0x6B});
+  CHECK((w.pump.writes == Writes{{OFFSET, FOUND}}));
+}
+
+TEST(withdrawn_isnt_one_the_pump_has_taken) {
+  Waiting w;
+  w.takes(0x6B, w.AT + S);
+  w.pushes(ANOTHER, w.AT + S + 1);
+  w.says(0x6C, {1}, w.AT + S + 2);
+  w.pump.run(w.AT + 2 * S, w.AT + 70 * S);
+  CHECK(w.pump.writes.empty());  // not once more
+  CHECK(w.came_to(TriggeredOutcome::RESTORED, SET));
+}
+
+// A write it refused has set nothing: what it says right after that is no older for it.
+TEST(withdrawn_what_the_pump_said_after_the_change_counts_whatever_it_refused_since) {
+  Waiting w(false);
+  w.pump.registers[OFFSET] = ANOTHER;
+  w.pump.refuses = true;
+  w.other.writes(OFFSET, 7, w.AT);
+  w.pump.cycle(w.AT, {0x6B});
+  w.pump.refuses = false;
+  w.pushes(ANOTHER, w.AT + S);
+  w.pump.registers[OFFSET] = SET;
+  w.pump.run(w.AT + 2 * S, w.AT + 70 * S);
+  CHECK(w.pump.writes.empty());
+  CHECK(w.came_to(TriggeredOutcome::NO_ANSWER, 0));
+}
+
+// --- What is learned until what was kept can be read ---------------------------------------------------
+
+namespace {
+
+std::shared_ptr<Store> kept_entry(uint8_t width = 2) {
+  auto store = std::make_shared<Store>();
+  Gateway g(store);
+  Client client(g, A, 0, {asking(300)});
+  auto msg = arm();
+  msg.width = width;
+  client.send(msg, 1 * S);
+  written(g, A, 1 * S);
+  client.writes(OFFSET, SET, 1 * S);
+  taken(g, 1 * S);
+  written(g, A, 1 * S);
+  return store;
+}
+
+// A gateway that has started, and can't read what it had for now.
+struct Unread {
+  std::shared_ptr<Store> store;
+  std::unique_ptr<Gateway> g;
+  Pump pump;
+  Client other;
+
+  explicit Unread(uint8_t width = 2)
+      : store(kept_entry(width)),
+        g((store->unreadable = true, std::make_unique<Gateway>(store))),
+        pump{*g, {{OFFSET, SET}}},
+        other(*g, B, 1 * S, {lasting()}, RIG) {}
+
+  void pushes(uint32_t value, uint64_t at_us) {
+    pump.exchange(
+        telegram(0x68, {0x44, 0x9C, 17, 0, uint8_t(OFFSET), uint8_t(OFFSET >> 8), uint8_t(value), uint8_t(value >> 8)}),
+        tgw::Exchange::Reply::NONE, 0, at_us, 0);
+  }
+
+  void reads(uint32_t value, uint64_t at_us) {
+    pump.registers[OFFSET] = value;
+    other.send(read_of(), at_us);
+    pump.cycle(at_us, {0x69});
+  }
+
+  void readable(uint64_t at_us) {
+    store->unreadable = false;
+    g->control->tick(at_us);
+    CHECK(armed_numbers(*g) == std::set<uint8_t>{0});
+  }
+
+  bool restores() {
+    pump.writes.clear();
+    pump.registers[OFFSET] = SET;
+    pump.run(400 * S, 420 * S);
+    bool wrote = pump.writes == Writes{{OFFSET, FOUND}};
+    CHECK(wrote || pump.writes.empty());
+    auto reports = g->failsafe().reports(id(THERMAESTRO), 421 * S);
+    CHECK(reports.size() == 1 &&
+          is_triggered(reports[0], 0, wrote ? TriggeredOutcome::RESTORED : TriggeredOutcome::NO_ANSWER));
+    return wrote;
+  }
+};
+
+}  // namespace
+
+TEST(unread_what_the_pump_said_meanwhile_counts_once_it_can_be_read) {
+  for (uint8_t width : {1, 2}) {
+    for (bool pushed : {false, true}) {
+      using Values = std::vector<uint32_t>;
+      for (const Values &values : {Values{ANOTHER}, Values{ANOTHER, SET}, Values{SET, ANOTHER}, Values{SET, SET},
+                                   Values{SET, ANOTHER, SET}, Values{}}) {
+        Unread u(width);
+        uint64_t at = 3 * S;
+        for (uint32_t value : values) {
+          if (pushed)
+            u.pushes(value, at);
+          else
+            u.reads(value, at);
+          at += S;
+        }
+        u.readable(10 * S);
+        bool other = std::count(values.begin(), values.end(), ANOTHER) != 0;
+        CHECK(u.restores() == !other);
+      }
+    }
+  }
+}
+
+TEST(unread_and_what_was_written_meanwhile) {
+  for (uint32_t value : {SET, ANOTHER}) {
+    for (int answer : {0, 1, 2}) {  // accepted, refused, none
+      Unread u;
+      u.pump.refuses = answer == 1;
+      u.pump.silent = answer == 2;
+      u.other.writes(OFFSET, value, 3 * S);
+      u.pump.cycle(3 * S, {0x6B});
+      u.pump.refuses = u.pump.silent = false;
+      u.readable(10 * S);
+      CHECK(u.restores() == (answer == 1));
+    }
+  }
+}
+
+TEST(unread_a_write_not_answered_yet_as_it_can_be_read) {
+  for (bool refused : {false, true}) {
+    Unread u;
+    u.pump.silent = true;
+    u.other.writes(OFFSET, SET, 9 * S);
+    u.pump.cycle(9 * S, {0x6B});
+    u.pump.silent = false;
+    u.readable(10 * S);
+    u.pump.exchange(telegram(0x6C, {uint8_t(refused ? 0 : 1)}), tgw::Exchange::Reply::NONE, 0, 11 * S, 0);
+    CHECK(u.restores() == refused);
+  }
+}
+
+// Right after the start, the pump may say what it looked at before that.
+TEST(unread_nothing_from_before_the_start_counts) {
+  Unread u;
+  u.pushes(FOUND, 1 * S);
+  u.readable(10 * S);
+  CHECK(u.restores());
+}
+
+// So a loss of power right after that doesn't bring it back.
+TEST(unread_what_was_learned_is_kept_at_once) {
+  Unread u;
+  u.reads(ANOTHER, 3 * S);
+  u.readable(10 * S);
+  CHECK(u.store->saved && u.store->saved->clients[0].armed[0].wrote == 0);
+}
+
+// It is read again every 10 seconds, whatever is asked meanwhile.
+TEST(unread_no_request_puts_off_reading_it_again) {
+  for (int what : {0, 1, 2}) {
+    for (uint64_t every : {1, 7, 9}) {
+      auto store = kept_entry();
+      store->unreadable = true;
+      Gateway g(store);
+      Client client(g, A, 0, {asking(300)});
+      store->unreadable = false;
+      uint64_t next = every;
+      for (uint64_t t = 1; t <= 12; t++) {
+        if (t == next) {
+          next += every;
+          if (what == 0)
+            Client(g, A, t * S, {asking(300)});
+          else
+            client.send(simple(what == 1 ? MessageType::DISARM : MessageType::ACK_TRIGGERED, 3, 20 + t), t * S);
+        }
+        g.control->tick(t * S);
+        written(g, A, t * S);
+        if (t == 10)
+          CHECK(armed_numbers(g) == std::set<uint8_t>{0});
+      }
+    }
+  }
+}
+
+// More than there is room to note: nothing is taken for a client's then.
+TEST(unread_past_what_it_can_note_nothing_is_restored) {
+  for (size_t registers : {tgw::Failsafe::MEANWHILE, tgw::Failsafe::MEANWHILE + 1}) {
+    Unread u;
+    for (size_t n = 0; n < registers; n++) {
+      uint16_t reg = 1000 + n;
+      u.pump.exchange(telegram(0x68, {uint8_t(reg), uint8_t(reg >> 8), 1, 0}), tgw::Exchange::Reply::NONE, 0, 5 * S, 0);
+    }
+    u.readable(10 * S);
+    CHECK(u.restores() == (registers == tgw::Failsafe::MEANWHILE));
+  }
+}
+
+// --- A block its client left behind ---------------------------------------------------------------------
+//
+// It is released, and that is tried again until it is read to have come of it. Once its client is
+// back, the block is the client's.
+
+namespace {
+
+constexpr uint16_t BLOCK = 47387;
+constexpr uint32_t FREE = 1, BLOCKED = 0, ELSE = 2;
+constexpr uint64_t GONE = 400 * S;  // its client, last heard at 2 s, has been gone for its 300
+
+tgw::Message block(uint8_t entry = 0, uint16_t reg = BLOCK) {
+  auto m = arm(entry, reg, BLOCKED, FREE);
+  auto release = tgw::Option::u8(Tag::RELEASE, 1);
+  release.tag |= tgw::CRITICAL;
+  m.options.push_back(release);
+  return m;
+}
+
+// Thermaestro has activated a block, and is gone.
+struct Left {
+  std::shared_ptr<Store> store = std::make_shared<Store>();
+  Gateway g{store};
+  Pump pump{g, {{BLOCK, FREE}}};
+  int lost{0};  // the next so many writes are accepted, and nothing comes of them
+
+  explicit Left(bool says_so = true, bool sends = true) {
+    Client client(g, A, 0, {asking(300)});
+    CHECK(is_answer(kept_answer(g, client, says_so ? block() : arm(0, BLOCK, BLOCKED, FREE), 2 * S), ArmResult::ARMED));
+    if (!sends)
+      return;
+    client.writes(BLOCK, BLOCKED, 2 * S);
+    pump.cycle(2 * S);
+    pump.writes.clear();
+  }
+
+  void run(uint64_t from_us, uint64_t until_us) {
+    for (uint64_t t = from_us; t <= until_us; t += S) {
+      auto before = pump.registers;
+      size_t had = pump.writes.size();
+      pump.run(t, t);
+      written(g, A, t + 2000);
+      if (pump.writes.size() != had && lost > 0) {
+        lost--;
+        pump.registers = before;
+      }
+    }
+  }
+
+  void states(uint32_t value, uint64_t at_us) {
+    pump.exchange(telegram(0x68, {uint8_t(BLOCK), uint8_t(BLOCK >> 8), uint8_t(value), 0}), tgw::Exchange::Reply::NONE,
+                  0, at_us, 0);
+  }
+
+  void takes(uint8_t token, uint64_t at_us) {
+    const QueuedRequest *queued = g.engine.reply_for(0x20, token, at_us);
+    CHECK(queued != nullptr);
+    if (queued == nullptr)
+      return;
+    auto data = telegram(token, {});
+    size_t len = queued->data.size();
+    data.insert(data.end(), queued->data.begin(), queued->data.end());
+    pump.exchange(data, tgw::Exchange::Reply::QUEUED, len, at_us, at_us);
+  }
+
+  void answers(uint8_t with, uint64_t at_us) {
+    pump.exchange(telegram(0x6C, {with}), tgw::Exchange::Reply::NONE, 0, at_us, 0);
+  }
+
+  Client back(uint64_t at_us) {
+    return Client(g, B, at_us, {asking(300), lasting()});
+  }
+
+  std::pair<size_t, size_t> counts() const {
+    return g.failsafe().counts(id(THERMAESTRO));
+  }
+
+  bool says(TriggeredOutcome outcome) const {
+    auto reports = g.failsafe().reports(id(THERMAESTRO), GONE);
+    return reports.size() == 1 && is_triggered(reports[0], 0, outcome);
+  }
+};
+
+using Counts = std::pair<size_t, size_t>;
+const Writes RELEASED{{BLOCK, FREE}};
+
+}  // namespace
+
+TEST(block_the_gateway_says_that_it_does_this) {
+  Gateway g;
+  CHECK(opt(Client(g, A, 0).welcome, Tag::FEATURES) & tgw::feature::RELEASES);
+  Gateway keyless(nullptr, false);
+  tgw::Message hello;
+  hello.type = MessageType::HELLO;
+  hello.id = 1;
+  auto data = tgw::encode(hello);
+  auto replies = decoded_to(keyless.control->handle(data.data(), data.size(), A, 0), A);
+  CHECK(replies.size() == 1 && !(opt(replies[0], Tag::FEATURES) & tgw::feature::RELEASES));
+}
+
+TEST(block_it_is_released_and_read_to_be) {
+  Left l;
+  l.run(GONE, GONE + 3 * S);
+  CHECK(l.pump.writes == RELEASED && l.says(TriggeredOutcome::UNVERIFIED) && l.counts() == Counts(0, 1));
+  l.run(GONE + 4 * S, GONE + 20 * S);
+  CHECK(l.pump.writes == RELEASED && l.says(TriggeredOutcome::RESTORED));
+  l.pump.registers[BLOCK] = BLOCKED;  // someone's, now
+  l.run(GONE + 21 * S, GONE + 2000 * S);
+  CHECK(l.pump.writes == RELEASED);
+}
+
+TEST(block_it_is_tried_again_until_something_comes_of_it) {
+  for (int lost : {1, 3, 6}) {
+    Left l;
+    l.lost = lost;
+    l.run(GONE, GONE + 2000 * S);
+    CHECK(l.pump.writes == Writes(lost + 1, {BLOCK, FREE}));
+    CHECK(l.pump.registers[BLOCK] == FREE && l.says(TriggeredOutcome::RESTORED));
+  }
+  for (bool refuses : {false, true}) {
+    Left l;
+    (refuses ? l.pump.refuses : l.pump.silent) = true;
+    l.run(GONE, GONE + 300 * S);
+    CHECK(l.pump.registers[BLOCK] == BLOCKED);
+    l.pump.refuses = l.pump.silent = false;
+    l.run(GONE + 301 * S, GONE + 1500 * S);
+    CHECK(l.pump.registers[BLOCK] == FREE && l.says(TriggeredOutcome::RESTORED));
+  }
+}
+
+TEST(block_ever_less_often_but_never_less_than_every_quarter_of_an_hour) {
+  Left l;
+  l.lost = 1000;
+  std::vector<uint64_t> times;
+  for (uint64_t at = GONE; at < GONE + 20000 * S; at += S) {
+    size_t had = l.pump.writes.size();
+    l.run(at, at);
+    if (l.pump.writes.size() != had)
+      times.push_back(at);
+  }
+  CHECK(times.size() > 10);
+  uint64_t before = 0, last = 0;
+  for (size_t i = 1; i < times.size(); i++) {
+    last = times[i] - times[i - 1];
+    CHECK(last >= before);
+    if (i == 1)
+      CHECK(last <= tgw::Failsafe::RELEASE_AGAIN_US + 5 * S);
+    before = last;
+  }
+  CHECK(last >= tgw::Failsafe::RELEASE_AGAIN_MOST_US && last <= tgw::Failsafe::RELEASE_AGAIN_MOST_US + 5 * S);
+  CHECK(l.says(TriggeredOutcome::UNVERIFIED));
+}
+
+TEST(block_whoever_wrote_the_same_since_but_an_entry_that_doesnt_say_so_isnt) {
+  for (bool says_so : {true, false}) {
+    Left l(says_so);
+    Client(l.g, B, 3 * S, {}, RIG).writes(BLOCK, BLOCKED, 3 * S);
+    l.pump.cycle(3 * S);
+    l.pump.writes.clear();
+    l.run(GONE, GONE + 2000 * S);
+    CHECK(l.pump.writes == (says_so ? RELEASED : Writes{}));
+    CHECK(l.says(says_so ? TriggeredOutcome::RESTORED : TriggeredOutcome::NO_ANSWER));
+  }
+}
+
+TEST(block_isnt_released_that_the_pump_hasnt_said_it_accepted) {
+  for (bool refused : {true, false}) {
+    Left l(true, false);
+    l.pump.registers[BLOCK] = BLOCKED;
+    Client client(l.g, A, 3 * S, {asking(300)});
+    client.writes(BLOCK, BLOCKED, 3 * S);
+    l.takes(0x6B, 3 * S);
+    if (refused)
+      l.answers(0, 3 * S + 1000);
+    l.run(20 * S, 21 * S);
+    // Its own word for it goes too, as another writes the same after it.
+    Client(l.g, C, 22 * S, {}, RIG).writes(BLOCK, BLOCKED, 22 * S);
+    l.pump.cycle(22 * S);
+    l.pump.writes.clear();
+    l.run(GONE, GONE + 100 * S);
+    CHECK(l.pump.writes.empty() && l.says(TriggeredOutcome::NO_ANSWER));
+  }
+}
+
+TEST(block_nor_one_the_pump_said_was_another_since) {
+  for (bool waiting : {false, true}) {
+    Left l;
+    if (waiting) {
+      l.g.control->tick(GONE);
+      l.pump.cycle(GONE, {0x69});
+      l.states(ELSE, GONE + 1);
+    } else {
+      l.states(ELSE, 10 * S);
+    }
+    l.run(GONE + S, GONE + 100 * S);
+    CHECK(l.pump.writes.empty() && l.says(TriggeredOutcome::NO_ANSWER));
+  }
+  Left l;
+  l.pump.registers[BLOCK] = ELSE;
+  l.run(GONE, GONE + 100 * S);
+  CHECK(l.pump.writes.empty() && l.says(TriggeredOutcome::SKIPPED));
+}
+
+TEST(block_a_register_that_never_answers_keeps_no_other_waiting) {
+  Gateway g(std::make_shared<Store>());
+  Pump pump{g, {}};
+  Client client(g, A, 0, {asking(300)});
+  for (int n = 0; n < 4; n++) {
+    CHECK(is_answer(kept_answer(g, client, block(n, BLOCK + n), (2 + n) * S), ArmResult::ARMED));
+    client.writes(BLOCK + n, BLOCKED, (2 + n) * S);
+    pump.cycle((2 + n) * S);
+  }
+  pump.writes.clear();
+  auto run = [&](uint64_t from_us, uint64_t until_us) {
+    for (uint64_t t = from_us; t <= until_us; t += S) {
+      pump.run(t, t);
+      written(g, A, t + 2000);
+    }
+  };
+  pump.deaf = BLOCK;
+  run(GONE, GONE + 200 * S);
+  CHECK(pump.registers[BLOCK] == BLOCKED);
+  for (int n = 1; n < 4; n++)
+    CHECK(pump.registers[BLOCK + n] == FREE);
+  CHECK(g.failsafe().counts(id(THERMAESTRO)) == Counts(1, 3));  // nothing was written to it, so nothing is reported
+  pump.deaf.reset();
+  run(GONE + 201 * S, GONE + 1300 * S);
+  CHECK(pump.registers[BLOCK] == FREE && g.failsafe().counts(id(THERMAESTRO)) == Counts(0, 4));
+}
+
+TEST(block_a_client_that_is_back_has_it_at_once_where_nothing_was_written) {
+  for (int step : {0, 1, 2}) {  // the read waits, or is taken; or the write waits
+    Left l;
+    l.g.control->tick(GONE);
+    if (step == 1)
+      l.takes(0x69, GONE);
+    if (step == 2) {
+      l.pump.cycle(GONE, {0x69});
+      CHECK((l.g.engine.depths()[{0x20, 0x6B}] == 1));
+    }
+    Client client = l.back(GONE + S);
+    CHECK((told(client) == std::vector<size_t>{1, 0, 0}));
+    l.run(GONE + 2 * S, GONE + 290 * S);
+    CHECK(l.pump.writes.empty() && l.counts() == Counts(1, 0));
+    CHECK(is_answer(kept_answer(l.g, client, simple(MessageType::DISARM), GONE + 291 * S), ArmResult::DISARMED));
+  }
+}
+
+TEST(block_what_the_pump_has_taken_is_finished_and_told_first) {
+  Left l;
+  l.g.control->tick(GONE);
+  l.pump.cycle(GONE, {0x69});
+  l.takes(0x6B, GONE + S);
+  Client client = l.back(GONE + 2 * S);
+  CHECK((told(client) == std::vector<size_t>{0, 0, 0}));
+  for (const auto &msg : {block(), simple(MessageType::DISARM), simple(MessageType::ACK_TRIGGERED)})
+    CHECK(is_answer(client.send(msg, GONE + 2 * S), ArmResult::REFUSED, ArmRefusal::TRIGGERED));
+  l.answers(1, GONE + 3 * S);
+  CHECK(l.counts() == Counts(0, 1) && l.says(TriggeredOutcome::UNVERIFIED));
+  l.run(GONE + 4 * S, GONE + 290 * S);
+  CHECK(l.pump.writes.empty());
+}
+
+TEST(block_nothing_is_begun_while_its_client_is_there_and_gone_again_it_goes_on) {
+  for (bool acknowledged : {false, true}) {
+    Left l;
+    l.lost = 1;
+    l.run(GONE, GONE + 3 * S);
+    Client client = l.back(GONE + 4 * S);
+    CHECK((told(client) == std::vector<size_t>{0, 1, 1}));
+    if (acknowledged) {
+      for (int twice : {0, 1})
+        CHECK(is_answer(kept_answer(l.g, client, simple(MessageType::ACK_TRIGGERED, 0, 8 + twice), GONE + 4 * S),
+                        ArmResult::ARMED));
+      CHECK(l.counts() == Counts(1, 0));
+    } else {
+      for (const auto &msg : {block(), simple(MessageType::DISARM)})
+        CHECK(is_answer(client.send(msg, GONE + 4 * S), ArmResult::REFUSED, ArmRefusal::TRIGGERED));
+    }
+    l.pump.writes.clear();
+    l.run(GONE + 5 * S, GONE + 303 * S);
+    CHECK(l.pump.writes.empty());
+    l.run(GONE + 304 * S, GONE + 340 * S);
+    CHECK(l.pump.writes == RELEASED && l.says(TriggeredOutcome::RESTORED));
+  }
+}
+
+TEST(block_a_report_of_what_isnt_released_yet_is_never_dropped) {
+  Left l;
+  for (uint64_t t = GONE; t < GONE + 40ull * 24 * 3600 * S; t += 300 * S) {
+    l.pump.run(t, t);
+    l.pump.registers[BLOCK] = BLOCKED;
+  }
+  CHECK(l.says(TriggeredOutcome::UNVERIFIED));
+}
+
+// Handed over to be kept as the pump takes it, before anything else can happen.
+TEST(block_a_gateway_that_lost_power_says_that_it_may_have_written_and_goes_on) {
+  Left l;
+  l.g.control->tick(GONE);
+  l.pump.cycle(GONE, {0x69});
+  l.takes(0x6B, GONE + S);
+  Gateway again(l.store);
+  CHECK(again.failsafe().counts(id(THERMAESTRO)) == Counts(0, 1));
+  Pump pump{again, {{BLOCK, BLOCKED}}};
+  pump.run(S, 290 * S);
+  CHECK(pump.writes.empty());
+  pump.run(GONE, GONE + 20 * S);
+  CHECK(pump.writes == RELEASED);
+  auto reports = again.failsafe().reports(id(THERMAESTRO), GONE);
+  CHECK(reports.size() == 1 && is_triggered(reports[0], 0, TriggeredOutcome::RESTORED));
+}
+
+TEST(block_is_released_though_that_cant_be_kept) {
+  Left l;
+  for (uint64_t t = GONE; t <= GONE + 20 * S; t += S) {
+    l.pump.run(t, t);
+    written(l.g, A, t + 2000, false);
+  }
+  CHECK(l.pump.registers[BLOCK] == FREE && l.says(TriggeredOutcome::RESTORED));
+}
+
+TEST(block_armed_again_for_the_same_it_stays_known_to_be_activated) {
+  Left l;
+  Client client = l.back(10 * S);
+  CHECK(is_answer(kept_answer(l.g, client, block(), 11 * S), ArmResult::ARMED));
+  client.send(simple(MessageType::BYE), 12 * S);
+  l.run(GONE, GONE + 20 * S);
+  CHECK(l.pump.writes == RELEASED);
+}
+
+// Saved before there was a byte for it: no entry is a block's then.
+TEST(block_what_was_kept_before_doesnt_say_it) {
+  Left l;
+  CHECK(l.store->saved->clients[0].armed[0].block == 3);
+  l.store->saved->clients[0].armed[0].block = 0;
+  l.store->saved->clients[0].armed[0].wrote = 0;
+  Gateway again(l.store);
+  Pump pump{again, {{BLOCK, BLOCKED}}};
+  pump.run(GONE, GONE + 20 * S);
+  CHECK(pump.writes.empty());
+}
+
+// The control port asks none of these for a client that was granted nothing. It isn't to rest on that.
+TEST(unread_nor_does_any_of_what_it_is_asked) {
+  for (int what : {0, 1, 2}) {
+    auto store = kept_entry();
+    bool readable = false;
+    tgw::FailsafeHooks hooks;
+    hooks.load = [&](tgw::FailsafeSaved &saved) {
+      saved = *store->saved;
+      return readable ? tgw::Loaded::FOUND : tgw::Loaded::UNREADABLE;
+    };
+    hooks.save = [](const tgw::FailsafeSaved &) {};
+    request_queues_type queues;
+    tgw::Engine engine{queues, {READ_KEY, WRITE_KEY}, 3};
+    tgw::Failsafe failsafe{engine, 0, hooks};
+    readable = true;
+    for (uint64_t t = 1; t <= 10; t++) {
+      if (what == 0)
+        failsafe.disarm(id(RIG), 3, t, 0, t * S);
+      else if (what == 1)
+        failsafe.ack_triggered(id(RIG), 3, t, 0, t * S);
+      else
+        failsafe.arm(id(RIG), arm(3), 16, 300, 0, t * S);
+      failsafe.saved(true);
+      failsafe.tick(t * S);
+    }
+    CHECK(failsafe.clients().count(id(THERMAESTRO)) == 1);
+  }
+}
+
+// Read before the pump had accepted it, and answered only after that.
+TEST(block_what_was_so_before_it_was_activated_says_nothing_of_it) {
+  Left l(true, false);
+  Client client(l.g, A, 3 * S, {asking(300)});
+  client.send(read_of(BLOCK), 3 * S);
+  l.takes(0x69, 3 * S);
+  client.writes(BLOCK, BLOCKED, 3 * S);
+  l.pump.cycle(3 * S + 1000, {0x6B});
+  l.pump.exchange(telegram(0x6A, {uint8_t(BLOCK), uint8_t(BLOCK >> 8), uint8_t(FREE), 0, 0, 0}),
+                  tgw::Exchange::Reply::NONE, 0, 3 * S + 5000, 0);
+  Client(l.g, C, 5 * S, {}, RIG).writes(BLOCK, BLOCKED, 5 * S);  // so that only that it was activated counts
+  l.pump.cycle(5 * S);
+  l.pump.writes.clear();
+  l.run(GONE, GONE + 20 * S);
+  CHECK(l.pump.writes == RELEASED);
+}
+
+TEST(block_gone_again_it_is_tried_at_once_however_long_the_pause_was) {
+  Left l;
+  l.lost = 1000;
+  l.run(GONE, GONE + 3000 * S);
+  uint64_t at = GONE + 3001 * S;
+  for (l.pump.writes.clear(); l.pump.writes.empty() && at < GONE + 5000 * S; at += S)
+    l.run(at, at);
+  l.lost = 0;
+  l.pump.writes.clear();
+  l.back(at);  // right after an attempt: the next would be a quarter of an hour away
+  l.run(at + S, at + 310 * S);
+  CHECK(l.pump.writes == RELEASED);
+}
+
+TEST(block_a_report_stays_though_nothing_is_written_any_more) {
+  Left l;
+  l.lost = 1;
+  l.run(GONE, GONE + 3 * S);
+  l.pump.deaf = BLOCK;
+  for (uint64_t t = GONE + 10 * S; t < GONE + 40ull * 24 * 3600 * S; t += 300 * S)
+    l.pump.run(t, t);
+  CHECK(l.pump.writes == RELEASED && l.says(TriggeredOutcome::UNVERIFIED));
+}
+
+// Whose the last write was says nothing new then: that it is being released is kept all the same.
+TEST(block_that_it_is_being_released_is_kept_at_once_whoever_wrote_last) {
+  Left l;
+  Client(l.g, C, 3 * S, {}, RIG).writes(BLOCK, BLOCKED, 3 * S);
+  l.pump.cycle(3 * S);
+  l.g.control->tick(GONE);
+  l.pump.cycle(GONE, {0x69});
+  l.takes(0x6B, GONE + S);
+  Gateway again(l.store);
+  CHECK(again.failsafe().counts(id(THERMAESTRO)) == Counts(0, 1));
 }

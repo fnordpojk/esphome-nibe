@@ -96,9 +96,10 @@ struct EngineStats {
 // A write to a register, and what became of it.
 struct Passed {
   enum class What : uint8_t {
-    TAKEN,    // the pump took it, or may have
-    REFUSED,  // it answered that it didn't carry it out
-    OVER,     // it answered, or was given up on, or which write it answered isn't certain
+    TAKEN,     // the pump took it, or may have
+    REFUSED,   // it answered that it didn't carry it out
+    ACCEPTED,  // it answered that it did
+    OVER,      // it was given up on, or which write the pump answered isn't certain
   };
   const void *client;  // nullptr: a plain request's
   uint16_t reg;

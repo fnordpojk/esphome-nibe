@@ -221,7 +221,7 @@ void Control::hello_(const Decoded &d, const uint8_t *data, size_t len, const Pe
   o.push_back(Option::u32(Tag::BOOT_ID, s.boot_id));
   uint32_t features = BASE_FEATURES;
   if (s.has_psk)
-    features |= feature::AUTH | feature::FAILSAFE;
+    features |= feature::AUTH | feature::FAILSAFE | feature::RELEASES;
   if (s.has_psk && s.failsafe.save)
     features |= feature::CONFIRMED_IS_STORED;
   o.push_back(Option::u32(Tag::FEATURES, features));

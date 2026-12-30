@@ -263,10 +263,11 @@ std::optional<RequestMeta> Engine::on_exchange(const Exchange &exchange) {
     bool ambiguous = writes_.size() > 1;
     Taken written = writes_.front();
     writes_.pop_front();
-    bool refused = !ambiguous && !exchange.payload.empty() && exchange.payload[0] != 1;
+    auto what = Passed::What::OVER;
+    if (!ambiguous && !exchange.payload.empty())
+      what = exchange.payload[0] == 1 ? Passed::What::ACCEPTED : Passed::What::REFUSED;
     if (on_write)
-      on_write(
-          {written.meta.owner, written.reg, written.value, refused ? Passed::What::REFUSED : Passed::What::OVER, now});
+      on_write({written.meta.owner, written.reg, written.value, what, now});
     if (expects_answer(written.meta)) {
       if (ambiguous)
         stats.ambiguous_answers++;

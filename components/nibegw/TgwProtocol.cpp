@@ -101,6 +101,7 @@ constexpr Spec SPECS[] = {
     fixed(Tag::REPLAYS_REJECTED, 4),
     fixed(Tag::WIFI_RSSI, 1),
     fixed(Tag::FREE_HEAP, 4),
+    fixed(Tag::RELEASE, 1),
     fixed(Tag::FAILSAFE, 5),
 };
 

@@ -6,7 +6,6 @@
 #include <functional>
 #include <map>
 #include <optional>
-#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -30,7 +29,22 @@
 // entry remembers whether the last write to its register that passed through the gateway was its
 // client's, of its value. Where it wasn't, the entry is reported as NO_ANSWER, with nothing
 // written: whose the value is, the client has to find out. The same where the pump has said since
-// that the register held another value: read by anyone, or pushed.
+// that the register held another value: read by anyone, or pushed. That holds until the pump is
+// handed the write: one that waits is withdrawn.
+//
+// An entry that only releases a block (`release`) is another matter: left there, a block does harm.
+// The gateway releases one that the pump has accepted from its client, until the pump says that the
+// register held another value, though it can't tell whose it is by now. It takes no answer of the
+// pump's for it: it reads what came of it, and tries again, ever less often, until the register holds
+// something else. One attempt at a time, each in its turn, so that a register that never answers
+// keeps no other waiting for long.
+//
+// It is the client's again once a session of the client is heard. From then on nothing is written:
+// what the pump hasn't taken is withdrawn. Where it has taken the write, that can't be stopped: until
+// it is over, the entry is counted neither as armed nor as reported, and can't be armed, disarmed or
+// acknowledged. If anything was written and not read as released, the entry has a report
+// (UNVERIFIED), and is the client's once it has acknowledged that; the entry is armed all the while,
+// and if the client is gone again the gateway goes on.
 //
 // It is a client of the engine like any other: its reads and writes wait in the same
 // queues, and a write waits for the one in flight. It is sent only within WITHIN_US of the
@@ -60,17 +74,40 @@ struct FailsafeEntry {
   bool wrote{false};
   bool wrote_before{false};
   uint8_t under_way{0};  // writes to its register that the pump may have taken, and hasn't answered
-  uint64_t over_us{0};   // when the last was over: what the pump looked at before may be from before it
+  // When the last that may have set something was over: what the pump looked at before that may be
+  // from before it.
+  uint64_t over_us{0};
+  bool release{false};  // it blocks something, and to restore it only releases that
+  // Of a block: the pump has accepted its client's write of this value, and has said of no other
+  // value that it was there since.
+  bool activated{false};
+  uint64_t activated_us{0};
+  uint8_t tries{0};     // to release it, since its client was heard
+  uint64_t next_us{0};  // not before this, again
 
+  // What is there, if it is this value, is to be restored.
+  bool may_write() const {
+    return wrote || (release && activated);
+  }
   bool same_value(const FailsafeEntry &other) const {
     return number == other.number && width == other.width && reg == other.reg && expected == other.expected;
   }
   bool operator==(const FailsafeEntry &other) const {
-    return same_value(other) && frame == other.frame;
+    return same_value(other) && frame == other.frame && release == other.release;
   }
   bool operator!=(const FailsafeEntry &other) const {
     return !(*this == other);
   }
+};
+
+// What was learned of a register while it couldn't be read what entries there are.
+struct Meanwhile {
+  uint32_t value{0};    // the first the pump said it held
+  uint32_t differs{0};  // the bits in which any other that it said differed from that
+  uint8_t size{0};      // that value's bytes; 0: none
+  bool passed{false};   // a write to it has passed, and wasn't refused
+  uint8_t under_way{0};
+  uint64_t over_us{0};
 };
 
 struct FailsafeOutcome {
@@ -97,7 +134,8 @@ struct FailsafeSaved {
     uint32_t expected;
     uint8_t frame[FRAME_LEN];
     uint8_t wrote;  // 0 in what was saved before there was one: not known, so not restored
-    uint8_t reserved;
+    uint8_t block;  // RELEASES, ACTIVATED; 0 in what was saved before there was one
+    static constexpr uint8_t RELEASES = 1, ACTIVATED = 2;
   };
   static_assert(sizeof(Armed) == 20, "what was saved before is read as it was");
   struct Triggered {
@@ -141,8 +179,13 @@ class Failsafe {
   static constexpr uint8_t ENTRIES = 16;
   static constexpr size_t MAX_CLIENTS = FailsafeSaved::CLIENTS;  // holding entries or reports at once
   static constexpr uint16_t FAILSAFE_MIN_S = 300, FAILSAFE_DEFAULT_S = 900, FAILSAFE_MAX_S = 7200;
-  static constexpr uint64_t SAVE_EVERY_US = 600000000;                     // what nobody waits for, at most this often
-  static constexpr uint64_t SAVE_AGAIN_US = 10000000;                      // after it couldn't be
+  static constexpr uint64_t SAVE_EVERY_US = 600000000;  // what nobody waits for, at most this often
+  static constexpr uint64_t SAVE_AGAIN_US = 10000000;   // after it couldn't be; and to read it again
+  // How soon a block is looked at again: at first, and at most. Twice as long after each time.
+  static constexpr uint64_t RELEASE_AGAIN_US = 5000000, RELEASE_AGAIN_MOST_US = 900000000;
+  // Of how many registers it is kept what was learned until it can be read what entries there are.
+  // Past that, nothing is taken for a client's.
+  static constexpr size_t MEANWHILE = 256;
   static constexpr uint64_t REPORT_KEPT_US = 30ull * 24 * 3600 * 1000000;  // unacknowledged, then dropped
   // How long an entry is tried, reading again as often as that takes.
   static constexpr uint64_t TRIGGER_US = 60000000;
@@ -204,10 +247,12 @@ class Failsafe {
   std::optional<Grant> grant(const ClientId &client, uint32_t asked_s, uint32_t asked_entries, uint64_t asker,
                              uint64_t now_us);
   uint16_t failsafe_s(const ClientId &client) const;
-  // What is held for `client`: entries armed, and reports not acknowledged.
+  // What is held for `client`: entries armed, and reports not acknowledged. One that has both is
+  // counted as reported, and one being triggered as neither.
   std::pair<size_t, size_t> counts(const ClientId &client) const;
-  // A session of `client` spoke: its fail-safe timeout starts again, and a triggering of its entries under
-  // way stops after the entry being triggered.
+  // A session of `client` spoke: its fail-safe timeout starts again, and its entries are its own to
+  // restore. No more of them is triggered, nor one again. One being triggered now is finished, unless
+  // it is a block, and the pump hasn't taken its release.
   void heard(const ClientId &client, uint64_t now_us);
   // The answer, or nullopt where it waits until what it says is kept (`saved`). `asker` is
   // the caller's, handed back with the answer.
@@ -242,6 +287,14 @@ class Failsafe {
   enum class Step : uint8_t { READ, WRITE };
 
   static ArmRefusal refusal_(const Message &msg, uint8_t entries);
+  bool being_triggered_(const ClientId &client, uint8_t entry) const;
+  void hand_over_(const ClientId &client, Client &known, uint64_t now_us);
+  void withdraw_();
+  void now_written_(uint64_t now_us);
+  void unanswered_(const FailsafeEntry &entry, uint64_t now_us);
+  void again_(uint64_t now_us);
+  Meanwhile *meanwhile_of_(uint16_t reg);
+  bool caught_up_(FailsafeEntry &entry) const;
   ArmRefusal triggered_refusal_(const ClientId &client, uint8_t entry) const;
   static Message armed_answer_(uint8_t entry, ArmResult result, uint32_t id, ArmRefusal detail = ArmRefusal::NONE);
   bool occupies_(const ClientId &client) const;
@@ -257,13 +310,13 @@ class Failsafe {
   void request_(uint8_t token, std::vector<uint8_t> frame, Step step, uint64_t ttl_us, uint64_t now_us);
   void done_(const FailsafeOutcome &outcome, uint64_t now_us);
   void load_(uint64_t now_us);
+  bool take_(const FailsafeSaved &saved, uint64_t now_us);
   void log_(const std::string &text) const;
 
   Engine &engine_;
   FailsafeHooks hooks_;
   Whose whose_;
   std::map<ClientId, Client> clients_;
-  std::set<ClientId> firing_;
   std::deque<std::pair<ClientId, FailsafeEntry>> queue_;
   std::optional<std::pair<ClientId, FailsafeEntry>> current_;
   std::optional<std::pair<uint32_t, Step>> pending_;  // the request in flight for the current entry
@@ -278,7 +331,12 @@ class Failsafe {
   bool failed_{false};     // the latest save did
   bool unread_{false};     // what is kept couldn't be read
   bool learned_{false};
+  bool news_{false};                         // a release was handed over: that is to be kept at once
+  std::map<uint16_t, Meanwhile> meanwhile_;  // while `unread_`, by register
+  bool missed_{false};                       // and there were more than are kept
+  uint64_t started_us_;
   uint64_t saved_us_;
+  uint64_t read_us_;  // when it was tried last to read what is kept
 };
 
 }  // namespace tgw

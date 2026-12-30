@@ -21,7 +21,9 @@ namespace tgw {
 // Microseconds from `then_us` to `now_us`, or 0 where `then_us` is later: a time read after
 // `now_us` was taken may have been kept meanwhile. Unsigned, the difference would wrap to
 // centuries, and every silence or timeout measured with it would be over at once.
-inline uint64_t since_us(uint64_t now_us, uint64_t then_us) { return now_us > then_us ? now_us - then_us : 0; }
+inline uint64_t since_us(uint64_t now_us, uint64_t then_us) {
+  return now_us > then_us ? now_us - then_us : 0;
+}
 
 static constexpr uint8_t VERSION_MAJOR = 0;  // 0 while the protocol is a draft
 static constexpr uint8_t REGISTRY_REVISION = 6;
@@ -104,12 +106,18 @@ enum class ArmRefusal : uint16_t {
   INVALID_FRAME,
   REGISTER_MISMATCH,
   BAD_WIDTH,
-  TRIGGERED,     // the entry is being triggered, or its outcome isn't acknowledged yet
-  NO_ROOM,   // entries are held for as many other clients as there is room for
+  TRIGGERED,   // the entry is being triggered, or its outcome isn't acknowledged yet
+  NO_ROOM,     // entries are held for as many other clients as there is room for
   NOT_STORED,  // the entry couldn't be saved, so it isn't armed
 };
 
-enum class TriggeredOutcome : uint8_t { RESTORED = 1, REFUSED, SKIPPED, NO_ANSWER };
+enum class TriggeredOutcome : uint8_t {
+  RESTORED = 1,
+  REFUSED,
+  SKIPPED,
+  NO_ANSWER,
+  UNVERIFIED,  // of a block to be released: written, and not read as released. It is armed yet
+};
 
 namespace subscription {
 static constexpr uint32_t FRAMES_ALL = 1 << 0;
@@ -127,6 +135,7 @@ static constexpr uint32_t TTL = 1 << 5;
 static constexpr uint32_t AUTH = 1 << 6;
 static constexpr uint32_t FAILSAFE = 1 << 7;
 static constexpr uint32_t CONFIRMED_IS_STORED = 1 << 8;
+static constexpr uint32_t RELEASES = 1 << 9;
 }  // namespace feature
 
 namespace request_flag {
@@ -181,6 +190,7 @@ enum class Tag : uint16_t {
   REPLAYS_REJECTED = 0x0317,
   WIFI_RSSI = 0x0318,
   FREE_HEAP = 0x0319,
+  RELEASE = 0x0401,
   FAILSAFE = 0x0801,  // u16 failsafe_s, u8 entries, u8 armed, u8 triggered
 };
 
