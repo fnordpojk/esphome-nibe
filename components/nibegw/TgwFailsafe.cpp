@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
+#include <tuple>
 
 namespace esphome {
 namespace nibegw {
@@ -55,6 +57,11 @@ std::vector<uint8_t> read_request(uint16_t reg) {
   return frame;
 }
 
+// What is kept of what is known of an entry.
+std::tuple<bool, Activated, bool> known_of(const FailsafeEntry &entry) {
+  return {entry.wrote, entry.activated, entry.recent};
+}
+
 Message report(const FailsafeOutcome &o, uint64_t now_us) {
   Message m;
   m.type = MessageType::TRIGGERED;
@@ -72,6 +79,20 @@ uint16_t clamp_failsafe(uint32_t seconds) {
 }
 
 }  // namespace
+
+void Said::add(uint32_t held, uint8_t len, bool before_any) {
+  differs |= (held ^ value) & mask(std::min(size, len));
+  if (len > size) {
+    value = held;
+    size = len;
+  }
+  if (before_any)
+    before = std::max(before, len);
+}
+
+bool Said::another_than(const FailsafeEntry &entry) const {
+  return (((value ^ entry.expected) | differs) & mask(std::min(size, entry.width))) != 0;
+}
 
 Failsafe::Failsafe(Engine &engine, uint64_t now_us, FailsafeHooks hooks, Whose whose)
     : engine_(engine),
@@ -383,6 +404,7 @@ void Failsafe::tick(uint64_t now_us) {
   }
   if (!current_)
     next_(now_us);
+  now_shows_(now_us);
   forget_(now_us);
   if (unread_) {
     if (since_us(now_us, read_us_) >= SAVE_AGAIN_US)
@@ -390,6 +412,16 @@ void Failsafe::tick(uint64_t now_us) {
   } else if (dirty_ && since_us(now_us, saved_us_) >= (failed_ ? SAVE_AGAIN_US : SAVE_EVERY_US)) {
     save(now_us);
   }
+}
+
+// Kept too, so that what is read right after a restart counts.
+void Failsafe::now_shows_(uint64_t now_us) {
+  bool changed = now_known_([&](const ClientId &, FailsafeEntry &entry) {
+    if (entry.recent && entry.under_way == 0 && now_us >= entry.shows_us)
+      entry.recent = false;
+  });
+  if (changed)
+    save(now_us);
 }
 
 // Drop the reports nobody acknowledged in time, then the clients holding nothing whose
@@ -464,7 +496,7 @@ void Failsafe::on_message(const Message &message, uint64_t now_us) {
     } else if (*value != (entry.expected & mask(entry.width))) {
       // Someone changed it while the client was offline: theirs stands.
       done_({entry.number, TriggeredOutcome::SKIPPED, entry.reg, *value, 0, 0}, now_us);
-    } else if (disturbed_) {
+    } else if (disturbed_ || may_not_show_(entry.reg)) {
       read_(now_us);
     } else if (!entry.may_write()) {
       log_("fail-safe timeout: " + std::to_string(entry.reg) + " holds the value of entry " +
@@ -526,16 +558,34 @@ void Failsafe::read_(uint64_t now_us) {
 // restored, the reading may be from before it: read again. A write carries two registers' worth,
 // so its neighbors count too.
 void Failsafe::passed_(const Passed &write) {
-  if (write.client == this && write.what == Passed::What::TAKEN)
-    now_written_(write.at_us);
+  bool over = write.what != Passed::What::TAKEN;
+  if (write.client == this)
+    now_written_(write.at_us, over);
   remember_(write);
-  if (write.client == this || !current_ || !pending_)
+  if (write.client == this)
+    return;
+  if (over && write.what != Passed::What::REFUSED) {
+    for (auto it = others_.begin(); it != others_.end();)
+      it = write.at_us < it->second + SHOWS_US ? std::next(it) : others_.erase(it);
+    others_[write.reg] = write.at_us;
+  }
+  if (!current_ || !pending_)
     return;
   int apart = int(write.reg) - int(current_->second.reg);
   if (apart < -1 || apart > 1)
     return;
   disturbed_ = true;
   withdraw_();
+}
+
+// The current entry's reading may be from before what someone else has written shows.
+bool Failsafe::may_not_show_(uint16_t reg) const {
+  for (const auto &[other, over_us] : others_) {
+    int apart = int(other) - int(reg);
+    if (apart >= -1 && apart <= 1 && asked_us_ < over_us + SHOWS_US)
+      return true;
+  }
+  return false;
 }
 
 // The write of the entry being triggered, if it waits yet: its fate has it read again.
@@ -545,16 +595,18 @@ void Failsafe::withdraw_() {
 }
 
 // The pump may have taken the release of a block. Until it is read to have come of it, its client is
-// to know that, whatever becomes of the gateway.
-void Failsafe::now_written_(uint64_t now_us) {
+// to know that, whatever becomes of the gateway; and, once that write is `over`, when it was: nothing
+// read before that tells what came of it.
+void Failsafe::now_written_(uint64_t now_us, bool over) {
   if (!current_ || !current_->second.release)
     return;
   const auto &entry = current_->second;
   auto known = clients_.find(current_->first);
   if (known == clients_.end())
     return;
-  dirty_ = dirty_ || known->second.triggered.count(entry.number) == 0;
-  news_ = news_ || known->second.triggered.count(entry.number) == 0;
+  bool news = !over && known->second.triggered.count(entry.number) == 0;
+  dirty_ = dirty_ || news;
+  news_ = news_ || news;
   known->second.triggered[entry.number] =
       FailsafeOutcome{entry.number, TriggeredOutcome::UNVERIFIED, entry.reg, entry.expected, now_us, now_us};
 }
@@ -583,6 +635,7 @@ void Failsafe::remember_(const Passed &write) {
       entry.under_way++;
       entry.wrote_before = entry.wrote;
       entry.wrote = whose != nullptr && *whose == client && ((write.value ^ entry.expected) & mask(entry.width)) == 0;
+      entry.recent = entry.recent || (entry.release && entry.wrote);
       return;
     }
     entry.under_way -= entry.under_way != 0;
@@ -590,10 +643,10 @@ void Failsafe::remember_(const Passed &write) {
       entry.wrote = entry.wrote_before;
       return;
     }
-    if (write.what == Passed::What::ACCEPTED && entry.release && entry.wrote) {
-      // No other is under way, so it is its client's that the pump accepted.
-      entry.activated = true;
-      entry.activated_us = write.at_us;
+    if (entry.release && entry.wrote) {  // no other is under way, so it is its client's
+      if (write.what == Passed::What::ACCEPTED)
+        entry.activated = Activated::ACCEPTED;
+      entry.shows_us = write.at_us + SHOWS_US;
     }
     entry.wrote_before = false;
     entry.over_us = write.at_us;
@@ -603,31 +656,43 @@ void Failsafe::remember_(const Passed &write) {
   news_ = false;
 }
 
+// Its client's own, once nothing else can have shown. A block was activated then, if nobody heard that
+// before.
+void Failsafe::read_there_(FailsafeEntry &entry) const {
+  if (!entry.release || entry.activated != Activated::NO)
+    return;
+  log_("fail-safe timeout: " + std::to_string(entry.reg) + " holds the block of entry " + std::to_string(entry.number) +
+       ", whose acceptance was never heard");
+  entry.activated = Activated::READ;
+}
+
 // The pump says what a register holds. If that isn't what a client wrote there before, its value
-// is there no more, whatever is found there later. Kept before anyone is told of it (`learned`).
+// is there no more, whatever is found there later. If it is, and a block, it has been activated. Kept
+// before anyone is told of it (`learned`).
 void Failsafe::seen_(const Stated &stated) {
   if (unread_ && stated.from_us >= int64_t(started_us_)) {
     Meanwhile *since = meanwhile_of_(stated.reg);
     if (since != nullptr) {
       uint8_t len = std::min<size_t>(stated.len, 4);
-      uint32_t held = le(stated.value, len);
-      if (uint8_t both = std::min(since->size, len))
-        since->differs |= (held ^ since->value) & mask(both);
-      if (len > since->size) {
-        since->value = held;
-        since->size = len;
-      }
+      Said &said = stated.from_us < int64_t(all_shows_us_()) ? since->early : since->said;
+      said.add(le(stated.value, len), len, !since->passed && since->under_way == 0);
     }
   }
   bool changed = now_known_([&](const ClientId &client, FailsafeEntry &entry) {
     size_t size = std::min<size_t>(entry.width, stated.len);
     if (entry.reg != stated.reg || size == 0)
       return;
-    if (((le(stated.value, size) ^ entry.expected) & mask(size)) == 0)
+    bool shows = !entry.release || stated.from_us >= int64_t(entry.shows_us);
+    bool since_over = stated.from_us >= int64_t(entry.over_us);
+    if (((le(stated.value, size) ^ entry.expected) & mask(size)) == 0) {
+      if (entry.wrote && entry.under_way == 0 && since_over && shows && size == entry.width)
+        read_there_(entry);
       return;
-    if (stated.from_us >= int64_t(entry.activated_us))
-      entry.activated = false;
-    if (stated.from_us < int64_t(entry.over_us))
+    }
+    if (!shows)
+      return;
+    entry.activated = Activated::NO;
+    if (!since_over)
       return;
     if (entry.under_way == 0)  // else what is under way may come after it
       entry.wrote = false;
@@ -653,22 +718,26 @@ Meanwhile *Failsafe::meanwhile_of_(uint16_t reg) {
 
 // Tells an entry that was read only now what was learned since the start; whether that is news.
 bool Failsafe::caught_up_(FailsafeEntry &entry) const {
-  bool wrote = entry.wrote, activated = entry.activated;
+  const auto was = known_of(entry);
   auto found = meanwhile_.find(entry.reg);
   if (found != meanwhile_.end()) {
     const Meanwhile &since = found->second;
-    uint8_t size = std::min(since.size, entry.width);
-    bool another = size != 0 && (((since.value ^ entry.expected) | since.differs) & mask(size)) != 0;
+    bool early = !entry.recent;  // else what was said so soon tells nothing
+    bool another = since.said.another_than(entry) || (early && since.early.another_than(entry));
+    if (entry.wrote && !another && (since.said.before >= entry.width || (early && since.early.before >= entry.width)))
+      read_there_(entry);
     bool its = entry.wrote && !another && !since.passed;
     entry.under_way = since.under_way;
     entry.wrote = its && since.under_way == 0;
     entry.wrote_before = its && since.under_way != 0;
-    entry.activated = entry.activated && !another;
+    if (another)
+      entry.activated = Activated::NO;
     entry.over_us = std::max(entry.over_us, since.over_us);
   } else if (missed_) {
-    entry.wrote = entry.activated = false;
+    entry.wrote = false;
+    entry.activated = Activated::NO;
   }
-  return entry.wrote != wrote || entry.activated != activated;
+  return known_of(entry) != was;
 }
 
 // Tells each entry what was learned; whether that is another than was so for any. If the one being
@@ -676,9 +745,9 @@ bool Failsafe::caught_up_(FailsafeEntry &entry) const {
 bool Failsafe::now_known_(const std::function<void(const ClientId &, FailsafeEntry &)> &now) {
   bool changed = false;
   auto tell = [&](const ClientId &client, FailsafeEntry &entry) {
-    bool wrote = entry.wrote, activated = entry.activated;
+    const auto was = known_of(entry);
     now(client, entry);
-    changed = changed || entry.wrote != wrote || entry.activated != activated;
+    changed = changed || known_of(entry) != was;
   };
   for (auto &[client, known] : clients_) {
     for (auto &[number, entry] : known.armed)
@@ -796,7 +865,8 @@ void Failsafe::save(uint64_t now_us) {
       a.expected = entry.expected;
       std::memcpy(a.frame, entry.frame.data(), FailsafeSaved::FRAME_LEN);
       a.wrote = entry.wrote ? 1 : 0;
-      a.block = (entry.release ? a.RELEASES : 0) | (entry.activated ? a.ACTIVATED : 0);
+      a.block = (entry.release ? a.RELEASES : 0) | (entry.activated == Activated::ACCEPTED ? a.ACCEPTED : 0) |
+                (entry.activated == Activated::READ ? a.READ : 0) | (entry.recent ? a.RECENT : 0);
     }
     for (const auto &[number, outcome] : known.triggered) {
       if (c.triggered_count == FailsafeSaved::ENTRIES)
@@ -856,8 +926,13 @@ bool Failsafe::take_(const FailsafeSaved &saved, uint64_t now_us) {
                           std::vector<uint8_t>(a.frame, a.frame + FailsafeSaved::FRAME_LEN)};
       entry.wrote = a.wrote == 1;
       entry.release = (a.block & a.RELEASES) != 0;
-      entry.activated = (a.block & a.ACTIVATED) != 0;
-      entry.over_us = entry.activated_us = started_us_;
+      if ((a.block & a.ACCEPTED) != 0)
+        entry.activated = Activated::ACCEPTED;
+      else if ((a.block & a.READ) != 0)
+        entry.activated = Activated::READ;
+      entry.recent = (a.block & a.RECENT) != 0;
+      entry.over_us = started_us_;
+      entry.shows_us = entry.recent ? all_shows_us_() : started_us_;
       news = caught_up_(entry) || news;
       known.armed[a.number] = std::move(entry);
     }

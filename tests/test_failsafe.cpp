@@ -2622,6 +2622,26 @@ tgw::Message block(uint8_t entry = 0, uint16_t reg = BLOCK) {
   return m;
 }
 
+void pump_states(Pump &pump, uint32_t value, uint64_t at_us) {
+  pump.exchange(telegram(0x68, {uint8_t(BLOCK), uint8_t(BLOCK >> 8), uint8_t(value), 0}), tgw::Exchange::Reply::NONE, 0,
+                at_us, 0);
+}
+
+void pump_takes(Gateway &g, Pump &pump, uint8_t token, uint64_t at_us) {
+  const QueuedRequest *queued = g.engine.reply_for(0x20, token, at_us);
+  CHECK(queued != nullptr);
+  if (queued == nullptr)
+    return;
+  auto data = telegram(token, {});
+  size_t len = queued->data.size();
+  data.insert(data.end(), queued->data.begin(), queued->data.end());
+  pump.exchange(data, tgw::Exchange::Reply::QUEUED, len, at_us, at_us);
+}
+
+void pump_answers(Pump &pump, uint8_t with, uint64_t at_us) {
+  pump.exchange(telegram(0x6C, {with}), tgw::Exchange::Reply::NONE, 0, at_us, 0);
+}
+
 // Thermaestro has activated a block, and is gone.
 struct Left {
   std::shared_ptr<Store> store = std::make_shared<Store>();
@@ -2653,23 +2673,15 @@ struct Left {
   }
 
   void states(uint32_t value, uint64_t at_us) {
-    pump.exchange(telegram(0x68, {uint8_t(BLOCK), uint8_t(BLOCK >> 8), uint8_t(value), 0}), tgw::Exchange::Reply::NONE,
-                  0, at_us, 0);
+    pump_states(pump, value, at_us);
   }
 
   void takes(uint8_t token, uint64_t at_us) {
-    const QueuedRequest *queued = g.engine.reply_for(0x20, token, at_us);
-    CHECK(queued != nullptr);
-    if (queued == nullptr)
-      return;
-    auto data = telegram(token, {});
-    size_t len = queued->data.size();
-    data.insert(data.end(), queued->data.begin(), queued->data.end());
-    pump.exchange(data, tgw::Exchange::Reply::QUEUED, len, at_us, at_us);
+    pump_takes(g, pump, token, at_us);
   }
 
   void answers(uint8_t with, uint64_t at_us) {
-    pump.exchange(telegram(0x6C, {with}), tgw::Exchange::Reply::NONE, 0, at_us, 0);
+    pump_answers(pump, with, at_us);
   }
 
   Client back(uint64_t at_us) {
@@ -2795,7 +2807,7 @@ TEST(block_nor_one_the_pump_said_was_another_since) {
       l.pump.cycle(GONE, {0x69});
       l.states(ELSE, GONE + 1);
     } else {
-      l.states(ELSE, 10 * S);
+      l.states(ELSE, 30 * S);
     }
     l.run(GONE + S, GONE + 100 * S);
     CHECK(l.pump.writes.empty() && l.says(TriggeredOutcome::NO_ANSWER));
@@ -2937,7 +2949,8 @@ TEST(block_armed_again_for_the_same_it_stays_known_to_be_activated) {
 // Saved before there was a byte for it: no entry is a block's then.
 TEST(block_what_was_kept_before_doesnt_say_it) {
   Left l;
-  CHECK(l.store->saved->clients[0].armed[0].block == 3);
+  using Armed = tgw::FailsafeSaved::Armed;
+  CHECK(l.store->saved->clients[0].armed[0].block == (Armed::RELEASES | Armed::ACCEPTED | Armed::RECENT));
   l.store->saved->clients[0].armed[0].block = 0;
   l.store->saved->clients[0].armed[0].wrote = 0;
   Gateway again(l.store);
@@ -3026,4 +3039,479 @@ TEST(block_that_it_is_being_released_is_kept_at_once_whoever_wrote_last) {
   l.takes(0x6B, GONE + S);
   Gateway again(l.store);
   CHECK(again.failsafe().counts(id(THERMAESTRO)) == Counts(0, 1));
+}
+
+// --- From when on what is read counts ------------------------------------------------------------------
+//
+// Not while the pump has the write, nor right after, as it may show it only a while later. And a block
+// that is read once its client's write can show was activated, though nobody heard the pump accept it.
+
+namespace {
+
+constexpr uint64_t SHOWS = tgw::Failsafe::SHOWS_US, GIVEN_UP = tgw::Engine::DEFAULT_ANSWER_TIMEOUT_US;
+constexpr uint64_t OVER = 3 * S + GIVEN_UP;  // when a write that the pump took at 3 s is given up on
+constexpr uint64_t SHOWN = OVER + SHOWS;
+using Armed = tgw::FailsafeSaved::Armed;
+
+void reads_block(Gateway &g, Pump &pump, Client &client, uint64_t at_us, uint16_t reg = BLOCK) {
+  client.send(read_of(reg), at_us);
+  pump.cycle(at_us, {0x69});
+  written(g, A, at_us + 2000);
+}
+
+// A write that the pump accepts, and that nothing comes of.
+void comes_to_nothing(Gateway &g, Pump &pump, Client &client, uint32_t value, uint64_t at_us, uint16_t reg = BLOCK) {
+  auto before = pump.registers;
+  client.writes(reg, value, at_us);
+  pump.cycle(at_us, {0x6B});
+  written(g, A, at_us + 2000);
+  pump.registers = before;
+  pump.writes.clear();
+}
+
+void runs(Gateway &g, Pump &pump, uint64_t from_us, uint64_t until_us) {
+  for (uint64_t t = from_us; t <= until_us; t += S) {
+    pump.run(t, t);
+    written(g, A, t + 2000);
+  }
+}
+
+// Whether the gateway releases it once its client is gone. If not, it says that it can't tell.
+bool releases(Gateway &g, Pump &pump) {
+  runs(g, pump, GONE, GONE + 100 * S);
+  bool released = pump.writes == RELEASED;
+  CHECK(released || pump.writes.empty());
+  auto reports = g.failsafe().reports(id(THERMAESTRO), GONE);
+  CHECK(reports.size() == 1 &&
+        is_triggered(reports[0], 0, released ? TriggeredOutcome::RESTORED : TriggeredOutcome::NO_ANSWER));
+  return released;
+}
+
+// The pump has taken Thermaestro's block at 3 s, and what it answered was lost.
+struct Unheard : Left {
+  Client client;
+
+  explicit Unheard(bool says_so = true, uint8_t width = 2) : Left(says_so, false), client(g, A, 3 * S, {asking(300)}) {
+    if (width != 2) {
+      auto msg = block();
+      msg.width = width;
+      CHECK(is_answer(kept_answer(g, client, msg, 3 * S), ArmResult::ARMED));
+    }
+    client.writes(BLOCK, BLOCKED, 3 * S);
+    takes(0x6B, 3 * S);
+    g.control->tick(OVER);
+    written(g, A, OVER + 1);
+    pump.registers[BLOCK] = BLOCKED;
+  }
+
+  void reads(uint64_t at_us) {
+    reads_block(g, pump, client, at_us);
+  }
+  void not_released(uint64_t at_us = 30 * S) {
+    comes_to_nothing(g, pump, client, FREE, at_us);
+  }
+  uint8_t kept() const {
+    return store->saved->clients[0].armed[0].block & (Armed::ACCEPTED | Armed::READ);
+  }
+};
+
+}  // namespace
+
+TEST(shown_a_block_that_is_read_is_released_though_nobody_heard_it_accepted) {
+  for (int route : {0, 1, 2}) {  // read by its client, or another, or pushed
+    Unheard u;
+    if (route == 0) {
+      u.reads(SHOWN);
+    } else if (route == 1) {
+      Client rig(u.g, B, 9 * S, {lasting()}, RIG);
+      reads_block(u.g, u.pump, rig, SHOWN);
+    } else {
+      u.states(BLOCKED, SHOWN + 2 * S);
+      written(u.g, A, SHOWN + 2 * S + 1);
+    }
+    u.not_released();
+    CHECK(releases(u.g, u.pump));
+  }
+}
+
+// Its client never tried. What the gateway reads before it writes counts as any reading.
+TEST(shown_nor_does_the_gateways_own_release_that_comes_to_nothing_end_it) {
+  for (int lost : {1, 3}) {
+    Unheard u;
+    u.lost = lost;
+    u.run(GONE, GONE + 400 * S);
+    CHECK(u.pump.writes == Writes(lost + 1, {BLOCK, FREE}));
+    CHECK(u.pump.registers[BLOCK] == FREE && u.says(TriggeredOutcome::RESTORED));
+  }
+}
+
+TEST(shown_it_stays_so_through_restarts_and_releases_that_come_to_nothing) {
+  Unheard u;
+  u.reads(SHOWN);
+  u.not_released();
+  auto store = u.store;
+  for (int restart : {0, 1, 2}) {
+    Gateway again(store);
+    Pump pump{again, {{BLOCK, BLOCKED}}};
+    runs(again, pump, GONE, GONE + 3 * S);
+    CHECK(pump.writes == RELEASED);
+    if (restart < 2)
+      continue;  // nothing came of it, and it lost power
+    pump.registers[BLOCK] = BLOCKED;
+    runs(again, pump, GONE + 4 * S, GONE + 60 * S);
+    CHECK(pump.writes == Writes(2, {BLOCK, FREE}) && pump.registers[BLOCK] == FREE);
+  }
+}
+
+TEST(shown_how_it_is_known_is_told_apart_and_kept) {
+  Unheard u;
+  CHECK(u.kept() == 0);
+  u.reads(SHOWN);
+  CHECK(u.kept() == Armed::READ);
+  Gateway again(u.store);
+  const auto &entry = again.failsafe().clients().at(id(THERMAESTRO)).armed.at(0);
+  CHECK(entry.activated == tgw::Activated::READ);
+  u.client.writes(BLOCK, BLOCKED, 30 * S);
+  u.pump.cycle(30 * S);
+  written(u.g, A, 30 * S + 2000);
+  CHECK(u.kept() == Armed::ACCEPTED);
+  u.reads(50 * S);
+  CHECK(u.kept() == Armed::ACCEPTED);
+}
+
+TEST(shown_not_one_whose_write_the_pump_never_got_or_refused) {
+  for (bool refused : {false, true}) {
+    Left l(true, false);
+    l.pump.registers[BLOCK] = BLOCKED;  // someone else's
+    Client client(l.g, A, 3 * S, {asking(300)});
+    if (refused) {
+      l.pump.refuses = true;
+      client.writes(BLOCK, BLOCKED, 3 * S);
+      l.pump.cycle(3 * S);
+      written(l.g, A, 3 * S + 2000);
+      l.pump.refuses = false;
+    }
+    reads_block(l.g, l.pump, client, 20 * S);
+    comes_to_nothing(l.g, l.pump, client, FREE, 30 * S);
+    CHECK(!releases(l.g, l.pump));
+  }
+}
+
+TEST(shown_nor_one_read_before_it_could_show) {
+  for (uint64_t at : {SHOWN - 1, SHOWN}) {
+    Unheard u;
+    u.reads(at);
+    u.not_released();
+    CHECK(releases(u.g, u.pump) == (at == SHOWN));
+  }
+}
+
+TEST(shown_nor_one_read_while_the_pump_has_it) {
+  Left l(true, false);
+  l.pump.registers[BLOCK] = BLOCKED;
+  Client client(l.g, A, 3 * S, {asking(300)});
+  client.writes(BLOCK, BLOCKED, 3 * S);
+  l.takes(0x6B, 3 * S);
+  reads_block(l.g, l.pump, client, 4 * S);
+  l.answers(0, 5 * S);  // refused, after all
+  written(l.g, A, 5 * S + 1);
+  comes_to_nothing(l.g, l.pump, client, FREE, 30 * S);
+  CHECK(!releases(l.g, l.pump));
+}
+
+TEST(shown_nor_what_another_register_holds) {
+  Unheard u;
+  u.pump.registers[BLOCK + 1] = BLOCKED;
+  reads_block(u.g, u.pump, u.client, 20 * S, BLOCK + 1);
+  u.not_released();
+  CHECK(!releases(u.g, u.pump));
+}
+
+// What the pump pushes is two bytes of a register's four.
+TEST(shown_nor_half_of_a_value) {
+  Unheard u(true, 4);
+  u.states(BLOCKED, 25 * S);
+  written(u.g, A, 25 * S + 1);
+  CHECK(u.kept() == 0);
+  u.reads(26 * S);
+  CHECK(u.kept() == Armed::READ);
+}
+
+TEST(shown_nor_one_read_to_have_ended) {
+  for (bool before : {false, true}) {
+    Unheard u;
+    if (before)
+      u.reads(SHOWN);
+    u.pump.registers[BLOCK] = ELSE;
+    u.reads(20 * S);
+    u.pump.registers[BLOCK] = BLOCKED;  // someone's
+    u.reads(25 * S);
+    CHECK(u.kept() == 0);
+    u.not_released();
+    CHECK(!releases(u.g, u.pump));
+  }
+}
+
+TEST(shown_nor_one_that_another_wrote_over_before_it_was_read) {
+  for (uint32_t value : {BLOCKED, ELSE}) {
+    Unheard u;
+    Client rig(u.g, B, 9 * S, {lasting()}, RIG);
+    comes_to_nothing(u.g, u.pump, rig, value, 10 * S);
+    u.reads(25 * S);
+    u.not_released();
+    CHECK(!releases(u.g, u.pump));
+  }
+}
+
+TEST(shown_nor_an_ordinary_setting) {
+  Unheard u(false);
+  u.reads(SHOWN);
+  CHECK(u.kept() == 0);
+  u.not_released();
+  CHECK(!releases(u.g, u.pump));
+}
+
+// The pump has accepted it, and shows it only a few seconds later.
+TEST(shown_the_value_from_before_said_too_soon_doesnt_end_a_block) {
+  for (bool heard : {true, false}) {
+    for (bool pushed : {false, true}) {
+      Left l(true, false);
+      Client client(l.g, A, 3 * S, {asking(300)});
+      client.writes(BLOCK, BLOCKED, 3 * S);
+      l.takes(0x6B, 3 * S);
+      uint64_t over = heard ? 4 * S : OVER;
+      if (heard)
+        l.answers(1, over);
+      else
+        l.g.control->tick(over);
+      written(l.g, A, over + 1);
+      if (pushed)
+        l.states(FREE, over + 4 * S);
+      else
+        reads_block(l.g, l.pump, client, over + S);
+      written(l.g, A, over + 5 * S);
+      l.pump.registers[BLOCK] = BLOCKED;
+      reads_block(l.g, l.pump, client, over + SHOWS);
+      comes_to_nothing(l.g, l.pump, client, FREE, 30 * S);
+      CHECK(releases(l.g, l.pump));
+    }
+  }
+}
+
+TEST(shown_said_once_it_would_show_it_does) {
+  for (uint64_t after : {SHOWS - 1, SHOWS}) {
+    Left l;                          // accepted 1 ms after 2 s
+    l.pump.registers[BLOCK] = FREE;  // not kept
+    Client rig(l.g, B, 3 * S, {lasting()}, RIG);
+    reads_block(l.g, l.pump, rig, 2 * S + 1000 + after);
+    l.pump.registers[BLOCK] = BLOCKED;
+    CHECK(releases(l.g, l.pump) == (after < SHOWS));
+  }
+}
+
+// A gateway that lost power right after it can't tell how long ago that was. One that did later can: what
+// it reads at once then ends the block.
+TEST(shown_after_a_loss_of_power_neither) {
+  for (uint64_t lost_after : {uint64_t(1), SHOWS - 1, SHOWS + S}) {
+    Left l;
+    l.g.control->tick(2 * S + 1000 + lost_after);
+    Gateway again(l.store);
+    Pump pump{again, {{BLOCK, FREE}}};
+    Client rig(again, B, 1 * S, {lasting()}, RIG);
+    reads_block(again, pump, rig, 1 * S);
+    pump.registers[BLOCK] = BLOCKED;
+    CHECK(releases(again, pump) == (lost_after < SHOWS));
+  }
+}
+
+// Then it may still have been about to do it as the gateway came back.
+TEST(shown_nor_where_the_pump_had_only_just_taken_it) {
+  for (bool given_up : {false, true}) {
+    Left l(true, false);
+    Client client(l.g, A, 3 * S, {asking(300)});
+    client.writes(BLOCK, BLOCKED, 3 * S);
+    l.takes(0x6B, 3 * S);
+    l.g.control->tick(given_up ? OVER : 4 * S);
+    Gateway again(l.store);
+    Pump pump{again, {{BLOCK, FREE}}};
+    Client rig(again, B, 0, {lasting()}, RIG);
+    reads_block(again, pump, rig, GIVEN_UP + SHOWS - 1);
+    pump.registers[BLOCK] = BLOCKED;
+    reads_block(again, pump, rig, GIVEN_UP + SHOWS);
+    const auto &entry = again.failsafe().clients().at(id(THERMAESTRO)).armed.at(0);
+    CHECK(entry.activated == tgw::Activated::READ);
+  }
+}
+
+// What was said too soon counts there: leaving it is what was chosen for those.
+TEST(shown_an_ordinary_setting_isnt_restored_after_any_other_value) {
+  Left l(false);
+  l.pump.registers[BLOCK] = FREE;
+  Client rig(l.g, B, 3 * S, {lasting()}, RIG);
+  reads_block(l.g, l.pump, rig, 3 * S);
+  l.pump.registers[BLOCK] = BLOCKED;
+  CHECK(!releases(l.g, l.pump));
+}
+
+// Up to a release of its client's at 25 s, which comes to nothing.
+TEST(shown_what_is_said_while_it_cant_be_read_what_there_is_counts_the_same) {
+  using Values = std::vector<std::pair<uint64_t, uint32_t>>;
+  struct Case {
+    Values said;
+    bool settled, released;
+  };
+  for (const Case &c : {
+           Case{{{20, BLOCKED}}, false, true}, Case{{{14, BLOCKED}}, false, false},  // too soon
+           Case{{{3, FREE}, {20, BLOCKED}}, false, true}, Case{{{20, ELSE}}, false, false},
+           Case{{{20, BLOCKED}, {21, ELSE}}, false, false},
+           Case{{{30, BLOCKED}}, false, false},            // only after another write
+           Case{{{3, BLOCKED}}, true, true},               // long after it was activated
+           Case{{{3, FREE}, {20, BLOCKED}}, true, false},  // the same, and it has ended
+       }) {
+    Unheard u;
+    if (c.settled) {
+      u.g.control->tick(SHOWN);
+      written(u.g, A, SHOWN + 1);
+    }
+    u.store->unreadable = true;
+    Gateway g(u.store);
+    Pump pump{g, {{BLOCK, BLOCKED}}};
+    Client client(g, A, 0, {lasting()}), rig(g, B, 0, {lasting()}, RIG);
+    bool wrote = false;
+    for (const auto &[at, value] : c.said) {
+      if (at > 25 && !wrote) {
+        comes_to_nothing(g, pump, client, FREE, 25 * S);
+        wrote = true;
+      }
+      pump.registers[BLOCK] = value;
+      reads_block(g, pump, rig, at * S);
+      pump.registers[BLOCK] = BLOCKED;
+    }
+    if (!wrote)
+      comes_to_nothing(g, pump, client, FREE, 25 * S);
+    u.store->unreadable = false;
+    g.control->tick(40 * S);
+    written(g, A, 40 * S + 1);
+    CHECK(armed_numbers(g) == std::set<uint8_t>{0});
+    CHECK(releases(g, pump) == c.released);
+  }
+}
+
+// The block may be theirs by then.
+TEST(shown_nor_what_is_read_meanwhile_while_the_pump_has_anothers_write) {
+  Unheard u;
+  u.store->unreadable = true;
+  Gateway g(u.store);
+  Pump pump{g, {{BLOCK, BLOCKED}}};
+  Client rig(g, B, 0, {lasting()}, RIG);
+  rig.writes(BLOCK, BLOCKED, 19 * S);
+  pump_takes(g, pump, 0x6B, 19 * S);
+  reads_block(g, pump, rig, 20 * S);
+  pump_answers(pump, 1, 21 * S);
+  written(g, A, 21 * S + 1);
+  u.store->unreadable = false;
+  g.control->tick(40 * S);
+  written(g, A, 40 * S + 1);
+  CHECK(!releases(g, pump));
+}
+
+TEST(shown_nor_half_of_a_value_meanwhile) {
+  for (bool whole : {false, true}) {
+    Unheard u(true, 4);
+    u.store->unreadable = true;
+    Gateway g(u.store);
+    Pump pump{g, {{BLOCK, BLOCKED}}};
+    Client rig(g, B, 0, {lasting()}, RIG);
+    if (whole)
+      reads_block(g, pump, rig, 20 * S);
+    else
+      pump_states(pump, BLOCKED, 20 * S);
+    written(g, A, 20 * S + 2001);
+    u.store->unreadable = false;
+    g.control->tick(40 * S);
+    written(g, A, 40 * S + 1);
+    CHECK(u.kept() == (whole ? Armed::READ : 0));
+  }
+}
+
+// Not of when the pump took it: what was read in between says nothing of what came of it. Accepted,
+// refused, or never answered; told at once, or in a session that comes later.
+TEST(shown_the_report_is_of_when_its_write_was_over) {
+  for (int answer : {1, 0, -1}) {
+    for (bool here : {true, false}) {
+      Left l;
+      l.g.control->tick(GONE);
+      l.pump.cycle(GONE, {0x69});
+      l.takes(0x6B, GONE + S);
+      if (here)
+        l.back(GONE + 2 * S);
+      uint64_t over = answer < 0 ? GONE + S + GIVEN_UP : GONE + 4 * S;
+      if (answer < 0)
+        l.g.control->tick(over);
+      else
+        l.answers(answer, over);
+      auto told = here ? l.g.failsafe().reports(id(THERMAESTRO), GONE + 9 * S) : l.back(GONE + 9 * S).after_welcome;
+      CHECK(told.size() == 1 && is_triggered(told[0], 0, TriggeredOutcome::UNVERIFIED));
+      CHECK(told.size() == 1 && told[0].triggered_us == over);
+    }
+  }
+}
+
+// It looks again only once its own release would show.
+TEST(shown_a_reading_that_came_too_soon_never_has_it_written_again_at_once) {
+  Left l;
+  l.g.control->tick(GONE);
+  l.pump.cycle(GONE, {0x69});
+  l.takes(0x6B, GONE + S);
+  l.answers(1, GONE + 2 * S);
+  l.run(GONE + 3 * S, GONE + 2 * S + SHOWS - 1);  // not done yet
+  CHECK(l.pump.writes.empty());
+  l.pump.registers[BLOCK] = FREE;
+  l.run(GONE + 2 * S + SHOWS, GONE + 30 * S);
+  CHECK(l.pump.writes.empty() && l.says(TriggeredOutcome::RESTORED));
+}
+
+// Another program's, accepted right before the gateway reads that the block is there.
+TEST(shown_a_change_that_doesnt_show_yet_isnt_written_over) {
+  for (int beside : {-1, 0, 1}) {
+    for (bool done : {true, false}) {
+      Left l;
+      Client rig(l.g, C, GONE - 2 * S, {lasting()}, RIG);
+      comes_to_nothing(l.g, l.pump, rig, ELSE, GONE - 2 * S, BLOCK + beside);
+      l.run(GONE - S, GONE + 5 * S);
+      CHECK(l.pump.writes.empty());
+      if (done)
+        l.pump.registers[BLOCK] = ELSE;
+      l.run(GONE + 6 * S, GONE + 60 * S);
+      CHECK(l.pump.writes == (done ? Writes{} : RELEASED));
+      CHECK(l.says(done ? TriggeredOutcome::SKIPPED : TriggeredOutcome::RESTORED));
+    }
+  }
+}
+
+TEST(shown_nor_where_another_register_was_written_after_it) {
+  Left l;
+  Client rig(l.g, C, GONE - 4 * S, {lasting()}, RIG);
+  comes_to_nothing(l.g, l.pump, rig, ELSE, GONE - 3 * S);
+  comes_to_nothing(l.g, l.pump, rig, ELSE, GONE - 2 * S, BLOCK + 9);
+  l.run(GONE - S, GONE + 5 * S);
+  CHECK(l.pump.writes.empty());
+}
+
+TEST(shown_but_one_that_was_refused_doesnt_hold_it_up) {
+  Left l;
+  Client rig(l.g, C, GONE - 4 * S, {lasting()}, RIG);
+  l.pump.refuses = true;
+  comes_to_nothing(l.g, l.pump, rig, ELSE, GONE - 2 * S);
+  l.pump.refuses = false;
+  l.run(GONE - S, GONE + 5 * S);
+  CHECK(l.pump.writes == RELEASED);
+}
+
+TEST(shown_but_one_two_registers_away_doesnt_hold_it_up) {
+  Left l;
+  Client rig(l.g, C, GONE - 2 * S, {lasting()}, RIG);
+  comes_to_nothing(l.g, l.pump, rig, ELSE, GONE - 2 * S, BLOCK + 2);
+  l.run(GONE - S, GONE + 5 * S);
+  CHECK(l.pump.writes == RELEASED);
 }

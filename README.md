@@ -201,9 +201,10 @@ ports, which stay exactly as they are:
   client's earlier value back, but only where the register still holds what the client
   wrote, and no other write to it has passed through the gateway since. An entry that only
   releases a block, such as one of hot-water charges, is tried again until the register is read
-  as released. What it did is reported when the client returns. Each client, known by the id it
-  gives when it connects, has its own entries and its own fail-safe timeout, so another client that
-  keeps talking doesn't keep its settings from being restored. What is armed is kept in
+  as released, as long as the gateway knows that the client's block was activated: the pump
+  accepted it, or was read to hold it later. What it did is reported when the client returns. Each
+  client, known by the id it gives when it connects, has its own entries and its own fail-safe
+  timeout, so another client that keeps talking doesn't keep its settings from being restored. What is armed is kept in
   flash through a reboot: whatever the client is told of an entry is written there first.
 
 ```yaml

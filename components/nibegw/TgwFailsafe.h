@@ -33,11 +33,13 @@
 // handed the write: one that waits is withdrawn.
 //
 // An entry that only releases a block (`release`) is another matter: left there, a block does harm.
-// The gateway releases one that the pump has accepted from its client, until the pump says that the
-// register held another value, though it can't tell whose it is by now. It takes no answer of the
-// pump's for it: it reads what came of it, and tries again, ever less often, until the register holds
-// something else. One attempt at a time, each in its turn, so that a register that never answers
-// keeps no other waiting for long.
+// The gateway releases one that its client has activated, until the pump says that the register held
+// another value, though it can't tell whose it is by now. That it was activated, the pump has said: by
+// accepting its client's write, or, where that wasn't heard, by holding that value once the write could
+// show, with no other write or value in between. It takes no answer of the pump's for its own: it reads
+// what came of it, and tries again, ever less often, until the register holds something else. One
+// attempt at a time, each in its turn, so that a register that never answers keeps no other waiting for
+// long.
 //
 // It is the client's again once a session of the client is heard. From then on nothing is written:
 // what the pump hasn't taken is withdrawn. Where it has taken the write, that can't be stopped: until
@@ -45,6 +47,11 @@
 // acknowledged. If anything was written and not read as released, the entry has a report
 // (UNVERIFIED), and is the client's once it has acknowledged that; the entry is armed all the while,
 // and if the client is gone again the gateway goes on.
+//
+// What a write has done shows only a while after it was accepted (SHOWS_US). What is read before that
+// tells neither that a block was activated nor that it has ended, and nothing is written on it if
+// someone else's write was that recent. And the report of a release is of when its write was over, not
+// of when the pump took it: what was read in between says nothing of it.
 //
 // It is a client of the engine like any other: its reads and writes wait in the same
 // queues, and a write waits for the one in flight. It is sent only within WITHIN_US of the
@@ -62,6 +69,13 @@ namespace tgw {
 
 using ClientId = std::string;  // CLIENT_ID's 16 bytes
 
+// Whether a block of its client's was there, and how that is known.
+enum class Activated : uint8_t {
+  NO,
+  ACCEPTED,  // the pump accepted its client's write
+  READ,      // nobody heard what it answered; once that write could show, it said the block was there
+};
+
 struct FailsafeEntry {
   uint8_t number{0};
   uint8_t width{0};
@@ -78,16 +92,18 @@ struct FailsafeEntry {
   // from before it.
   uint64_t over_us{0};
   bool release{false};  // it blocks something, and to restore it only releases that
-  // Of a block: the pump has accepted its client's write of this value, and has said of no other
-  // value that it was there since.
-  bool activated{false};
-  uint64_t activated_us{0};
+  // Of a block: it was, and the pump has said of no other value that it was there since.
+  Activated activated{Activated::NO};
+  // Of a block: from when on its client's latest write of it can't but show. What the pump looked at
+  // before that tells nothing of it.
+  uint64_t shows_us{0};
+  bool recent{false};   // that wasn't yet, as far as is kept
   uint8_t tries{0};     // to release it, since its client was heard
   uint64_t next_us{0};  // not before this, again
 
   // What is there, if it is this value, is to be restored.
   bool may_write() const {
-    return wrote || (release && activated);
+    return wrote || (release && activated != Activated::NO);
   }
   bool same_value(const FailsafeEntry &other) const {
     return number == other.number && width == other.width && reg == other.reg && expected == other.expected;
@@ -100,12 +116,22 @@ struct FailsafeEntry {
   }
 };
 
+// What the pump has said that a register held.
+struct Said {
+  uint32_t value{0};    // the first
+  uint32_t differs{0};  // the bits in which any other differed from that
+  uint8_t size{0};      // that value's bytes; 0: none
+  uint8_t before{0};    // the most bytes it said before any write to it
+
+  void add(uint32_t held, uint8_t len, bool before_any);
+  bool another_than(const FailsafeEntry &entry) const;
+};
+
 // What was learned of a register while it couldn't be read what entries there are.
 struct Meanwhile {
-  uint32_t value{0};    // the first the pump said it held
-  uint32_t differs{0};  // the bits in which any other that it said differed from that
-  uint8_t size{0};      // that value's bytes; 0: none
-  bool passed{false};   // a write to it has passed, and wasn't refused
+  Said early;          // so soon after the start that a write from right before it may not have shown
+  Said said;           // after that
+  bool passed{false};  // a write to it has passed, and wasn't refused
   uint8_t under_way{0};
   uint64_t over_us{0};
 };
@@ -134,8 +160,8 @@ struct FailsafeSaved {
     uint32_t expected;
     uint8_t frame[FRAME_LEN];
     uint8_t wrote;  // 0 in what was saved before there was one: not known, so not restored
-    uint8_t block;  // RELEASES, ACTIVATED; 0 in what was saved before there was one
-    static constexpr uint8_t RELEASES = 1, ACTIVATED = 2;
+    uint8_t block;  // these; 0 in what was saved before there was one
+    static constexpr uint8_t RELEASES = 1, ACCEPTED = 2, READ = 4, RECENT = 8;
   };
   static_assert(sizeof(Armed) == 20, "what was saved before is read as it was");
   struct Triggered {
@@ -181,8 +207,11 @@ class Failsafe {
   static constexpr uint16_t FAILSAFE_MIN_S = 300, FAILSAFE_DEFAULT_S = 900, FAILSAFE_MAX_S = 7200;
   static constexpr uint64_t SAVE_EVERY_US = 600000000;  // what nobody waits for, at most this often
   static constexpr uint64_t SAVE_AGAIN_US = 10000000;   // after it couldn't be; and to read it again
+  // How long after the pump has answered a write, or that was given up on, it may still show what was
+  // there before. Not measured yet: taken to be long.
+  static constexpr uint64_t SHOWS_US = 10000000;
   // How soon a block is looked at again: at first, and at most. Twice as long after each time.
-  static constexpr uint64_t RELEASE_AGAIN_US = 5000000, RELEASE_AGAIN_MOST_US = 900000000;
+  static constexpr uint64_t RELEASE_AGAIN_US = SHOWS_US, RELEASE_AGAIN_MOST_US = 900000000;
   // Of how many registers it is kept what was learned until it can be read what entries there are.
   // Past that, nothing is taken for a client's.
   static constexpr size_t MEANWHILE = 256;
@@ -290,7 +319,14 @@ class Failsafe {
   bool being_triggered_(const ClientId &client, uint8_t entry) const;
   void hand_over_(const ClientId &client, Client &known, uint64_t now_us);
   void withdraw_();
-  void now_written_(uint64_t now_us);
+  void now_written_(uint64_t now_us, bool over);
+  void now_shows_(uint64_t now_us);
+  bool may_not_show_(uint16_t reg) const;
+  void read_there_(FailsafeEntry &entry) const;
+  // From when on also what the pump had taken right before the start can't but show.
+  uint64_t all_shows_us_() const {
+    return started_us_ + Engine::DEFAULT_ANSWER_TIMEOUT_US + SHOWS_US;
+  }
   void unanswered_(const FailsafeEntry &entry, uint64_t now_us);
   void again_(uint64_t now_us);
   Meanwhile *meanwhile_of_(uint16_t reg);
@@ -323,13 +359,14 @@ class Failsafe {
   std::vector<std::pair<ClientId, FailsafeOutcome>> just_triggered_;
   std::vector<Awaiting> awaiting_;
   uint32_t next_id_{FIRST_ID};
-  uint64_t until_us_{0};   // when the current entry is given up on
-  uint64_t asked_us_{0};   // when the pump was asked for its latest reading
-  bool disturbed_{false};  // another write to its register has passed through since
-  bool dirty_{false};      // what is kept may differ from what is held here
-  bool handed_{false};     // handed to `save`, and not said to be written yet
-  bool failed_{false};     // the latest save did
-  bool unread_{false};     // what is kept couldn't be read
+  uint64_t until_us_{0};                 // when the current entry is given up on
+  uint64_t asked_us_{0};                 // when the pump was asked for its latest reading
+  bool disturbed_{false};                // another write to its register has passed through since
+  std::map<uint16_t, uint64_t> others_;  // when someone else's last write to each was over, if lately
+  bool dirty_{false};                    // what is kept may differ from what is held here
+  bool handed_{false};                   // handed to `save`, and not said to be written yet
+  bool failed_{false};                   // the latest save did
+  bool unread_{false};                   // what is kept couldn't be read
   bool learned_{false};
   bool news_{false};                         // a release was handed over: that is to be kept at once
   std::map<uint16_t, Meanwhile> meanwhile_;  // while `unread_`, by register
