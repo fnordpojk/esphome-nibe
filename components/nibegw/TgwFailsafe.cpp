@@ -565,8 +565,10 @@ void Failsafe::passed_(const Passed &write) {
   if (write.client == this)
     return;
   if (over && write.what != Passed::What::REFUSED) {
+    // What a reading that was asked for before this may not show is needed until it is read.
+    uint64_t asked_us = current_ ? std::min(asked_us_, write.at_us) : write.at_us;
     for (auto it = others_.begin(); it != others_.end();)
-      it = write.at_us < it->second + SHOWS_US ? std::next(it) : others_.erase(it);
+      it = asked_us < it->second + SHOWS_US ? std::next(it) : others_.erase(it);
     others_[write.reg] = write.at_us;
   }
   if (!current_ || !pending_)

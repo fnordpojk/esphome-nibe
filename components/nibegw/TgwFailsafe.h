@@ -359,14 +359,15 @@ class Failsafe {
   std::vector<std::pair<ClientId, FailsafeOutcome>> just_triggered_;
   std::vector<Awaiting> awaiting_;
   uint32_t next_id_{FIRST_ID};
-  uint64_t until_us_{0};                 // when the current entry is given up on
-  uint64_t asked_us_{0};                 // when the pump was asked for its latest reading
-  bool disturbed_{false};                // another write to its register has passed through since
-  std::map<uint16_t, uint64_t> others_;  // when someone else's last write to each was over, if lately
-  bool dirty_{false};                    // what is kept may differ from what is held here
-  bool handed_{false};                   // handed to `save`, and not said to be written yet
-  bool failed_{false};                   // the latest save did
-  bool unread_{false};                   // what is kept couldn't be read
+  uint64_t until_us_{0};   // when the current entry is given up on
+  uint64_t asked_us_{0};   // when the pump was asked for its latest reading
+  bool disturbed_{false};  // another write to its register has passed through since
+  // When someone else's last write to each was over, as long as a reading may not show it.
+  std::map<uint16_t, uint64_t> others_;
+  bool dirty_{false};   // what is kept may differ from what is held here
+  bool handed_{false};  // handed to `save`, and not said to be written yet
+  bool failed_{false};  // the latest save did
+  bool unread_{false};  // what is kept couldn't be read
   bool learned_{false};
   bool news_{false};                         // a release was handed over: that is to be kept at once
   std::map<uint16_t, Meanwhile> meanwhile_;  // while `unread_`, by register

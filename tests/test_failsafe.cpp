@@ -6,10 +6,13 @@
 #include "../components/nibegw/TgwControl.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <set>
+#include <sstream>
 
 using namespace esphome::nibegw;
 using tgw::ArmRefusal;
@@ -3498,6 +3501,38 @@ TEST(shown_nor_where_another_register_was_written_after_it) {
   CHECK(l.pump.writes.empty());
 }
 
+// Whether a reading counts is a matter of when it was asked for, and not of what has happened elsewhere
+// since: `meanwhile` after the other's change can't but show, or not at all (0).
+TEST(shown_nor_where_another_is_written_while_it_is_being_read) {
+  const uint64_t shows = GONE + SHOWS;
+  for (int beside : {-1, 0, 1}) {
+    for (int64_t asked : {-int64_t(S), int64_t(-1), int64_t(0), int64_t(1)}) {
+      for (uint16_t elsewhere : {uint16_t(BLOCK - 2), uint16_t(BLOCK + 2), OFFSET}) {
+        for (uint64_t meanwhile : {uint64_t(1), uint64_t(2), S, uint64_t(0)}) {
+          Left l;
+          Client rig(l.g, C, GONE - S, {lasting()}, RIG);
+          rig.writes(BLOCK + beside, ELSE, GONE - S);
+          l.takes(0x6B, GONE - S);
+          l.answers(1, GONE);
+          l.g.control->tick(shows - 2 * S);
+          uint64_t at = shows + asked;
+          l.takes(0x69, at);
+          if (meanwhile != 0) {
+            rig.writes(elsewhere, 8, at + 1);
+            l.takes(0x6B, at + 1);
+            l.answers(1, at + 1 + meanwhile);
+          }
+          l.pump.exchange(telegram(0x6A, {uint8_t(BLOCK), uint8_t(BLOCK >> 8), uint8_t(BLOCKED), 0, 0, 0}),
+                          tgw::Exchange::Reply::NONE, 0, at + 2 * S, 0);
+          written(l.g, A, at + 2 * S);
+          CHECK(l.g.queues[WRITE_KEY].empty() == (asked < 0));
+          CHECK(l.g.queues[READ_KEY].empty() == (asked >= 0));
+        }
+      }
+    }
+  }
+}
+
 TEST(shown_but_one_that_was_refused_doesnt_hold_it_up) {
   Left l;
   Client rig(l.g, C, GONE - 4 * S, {lasting()}, RIG);
@@ -3514,4 +3549,117 @@ TEST(shown_but_one_two_registers_away_doesnt_hold_it_up) {
   comes_to_nothing(l.g, l.pump, rig, ELSE, GONE - 2 * S, BLOCK + 2);
   l.run(GONE - S, GONE + 5 * S);
   CHECK(l.pump.writes == RELEASED);
+}
+
+// --- The runs of the Python gateway --------------------------------------------------------------------
+//
+// Its own, taken step by step: this one is to have the same after each (vectors/README.md). `TGW_RUNS`
+// names a longer file of them.
+
+namespace {
+
+struct Replay {
+  std::shared_ptr<Store> store = std::make_shared<Store>();
+  Gateway g{store};
+  Pump pump{g, {}};
+  Client own{g, A, 0, {asking(300), lasting()}};
+  Client rig{g, B, 0, {lasting()}, RIG};
+  uint64_t rig_heard{S};
+
+  explicit Replay(bool release) {
+    auto msg = release ? block() : arm(0, BLOCK, BLOCKED, FREE);
+    auto answers = own.send(msg, S);
+    auto later = written(g, A, S);
+    answers.insert(answers.end(), later.begin(), later.end());
+    CHECK(is_answer(answers, ArmResult::ARMED));
+  }
+
+  void does(uint64_t at, const std::string &what, const std::string &who, uint16_t reg, uint32_t value) {
+    Client &client = who == "own" ? own : rig;
+    g.control->tick(at);
+    if (at >= rig_heard + 150 * S) {
+      rig.send(simple(MessageType::KEEPALIVE), at);
+      rig_heard = at;
+    }
+    if (what == "writes") {
+      client.writes(reg, value, at);
+      pump_takes(g, pump, 0x6B, at);
+    } else if (what == "answers") {
+      pump_answers(pump, value, at);
+    } else if (what == "asks") {
+      client.send(read_of(reg), at);
+      pump_takes(g, pump, 0x69, at);
+    } else if (what == "says") {
+      pump.exchange(telegram(0x6A, {uint8_t(reg), uint8_t(reg >> 8), uint8_t(value), uint8_t(value >> 8), 0, 0}),
+                    tgw::Exchange::Reply::NONE, 0, at, 0);
+    } else if (what == "gateway_asks") {
+      pump_takes(g, pump, 0x69, at);
+    } else if (what == "gateway_writes") {
+      pump_takes(g, pump, 0x6B, at);
+    } else {
+      CHECK(what == "nothing" || what == "gives_up");
+    }
+    written(g, A, at);
+  }
+
+  std::string state() {
+    std::ostringstream out;
+    out << !g.queues[READ_KEY].empty() << ' ' << !g.queues[WRITE_KEY].empty() << ' ';
+    const auto &known = g.failsafe().clients().at(id(THERMAESTRO));
+    auto found = known.armed.find(0);
+    if (found == known.armed.end()) {
+      out << "- -";
+    } else {
+      static const char *const HOW[] = {"no", "accepted", "read"};
+      out << found->second.wrote << ' ' << HOW[static_cast<int>(found->second.activated)];
+    }
+    auto report = known.triggered.find(0);
+    if (report == known.triggered.end())
+      out << " -";
+    else
+      out << ' ' << static_cast<int>(report->second.outcome);
+    return out.str();
+  }
+};
+
+}  // namespace
+
+TEST(runs_of_the_python_gateway_come_to_the_same) {
+  const char *longer = std::getenv("TGW_RUNS");
+  std::ifstream in(longer != nullptr ? longer : "vectors/failsafe-runs.txt");
+  CHECK(in.good());
+  std::unique_ptr<Replay> run;
+  std::string line, so_far;
+  size_t steps = 0, differ = 0;
+  bool differs = false;
+  while (std::getline(in, line)) {
+    if (line.rfind("case ", 0) == 0) {
+      run = std::make_unique<Replay>(line == "case block");
+      so_far.clear();
+      differs = false;
+      continue;
+    }
+    so_far += "\n    " + line;
+    if (differs || !run)
+      continue;
+    std::istringstream words(line);
+    uint64_t at;
+    std::string what, who, colon, expected;
+    uint32_t reg, value;
+    words >> at >> what >> who >> reg >> value >> colon;
+    CHECK(words.good() && colon == ":");
+    std::getline(words >> std::ws, expected);
+    run->does(at, what, who, reg, value);
+    steps++;
+    auto got = run->state();
+    if (got != expected) {
+      differs = true;
+      if (++differ <= 3)
+        CHECK_MSG(got == expected, got + so_far);
+    }
+  }
+  CHECK(steps > 1000);
+  CHECK(differ == 0);
+  if (longer != nullptr)
+    std::printf("%zu steps replayed, %zu runs differ\n", steps, differ);
 }
